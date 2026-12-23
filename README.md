@@ -66,23 +66,24 @@ python3 tools/render_trace.py nuraft_bug.jsonl -o nuraft_bug.html
 
 ---
 
-## LevelDB crash recovery
+## LevelDB Crash Consistency & Automated Fuzzing
 
-The optional [LevelDB harness](showcase/leveldb/) runs unmodified [Google LevelDB 1.23](https://github.com/google/leveldb/tree/99b3c03b3284f5886f9ef9a4ef703d57373e61be) on DetLoom's virtual disk. The core build remains dependency-free. Enable this experiment with:
+The optional [LevelDB harness](showcase/leveldb/) runs unmodified [Google LevelDB 1.23](https://github.com/google/leveldb/tree/99b3c03b3284f5886f9ef9a4ef703d57373e61be) on DetLoom's `VirtualDisk` via a ~235 LOC `EnvWrapper` adapter (`disk_env.hpp`). The core library remains dependency-free. Enable and test with:
 
 ```bash
 cmake -S . -B build-leveldb -DCMAKE_BUILD_TYPE=Release -DDETLOOM_BUILD_LEVELDB_SHOWCASE=ON
-cmake --build build-leveldb --config Release --target leveldb_recovery --parallel
-ctest --test-dir build-leveldb -C Release -R detloom_leveldb_recovery --output-on-failure
+cmake --build build-leveldb --config Release --target leveldb_recovery leveldb_crash_fuzz --parallel
+ctest --test-dir build-leveldb -C Release -R '^detloom_leveldb_' --output-on-failure
 ```
 
-For an offline build, add `-DFETCHCONTENT_SOURCE_DIR_LEVELDB=/absolute/path/to/leveldb` at configure time. Use the pinned checkout above.
+For an offline build, add `-DDETLOOM_LEVELDB_SOURCE_DIR=/absolute/path/to/leveldb` (or `-DFETCHCONTENT_SOURCE_DIR_LEVELDB=...`) pointing to the pinned checkout above.
 
-- Eight seeds tear an unsynced WAL tail. Each run verifies two crash/reopen cycles, checks both keys of every batch, and checks that the truncated batch stays absent.
-- A negative control acknowledges a WAL sync without performing it. The test requires loss of that batch and survival of the preceding synced batch. This fault is deliberately injected by the adapter.
-- A 64 KiB write buffer forces rotation. During `CompactRange` the harness copies disk state at table and MANIFEST appends and syncs. It also captures the two sides of a CURRENT rename on reopen. Each image undergoes crash rollback and must recover all 24 acknowledged batches without creating a replacement database.
+- **Targeted recovery harness (`leveldb_recovery`)**: tears unsynced WAL tails across 8 seeds (two crash/reopen cycles each), checks an injected missing-WAL-sync negative control, and verifies 15 crash snapshots across `CompactRange`, SSTable writes, `MANIFEST` updates, and `CURRENT` replacement (recovering all 24 acknowledged batches).
+- **Automated crash-consistency fuzzer (`leveldb_crash_fuzz`)**: generates randomized sequences of `Put`, `Delete`, multi-key `WriteBatch` transactions, `CompactRange`, live crashes, and `op_seq`-level compaction/metadata cuts; verifies full-DB iterator recovery against an independent prefix-atomic reference oracle; supports deterministic `[REPLAY MATCH]`, Zeller `ddmin` workload shrinking, and JSONL trace export (`tools/render_trace.py`).
+  - **200-seed randomized campaign** (`--mode fuzz --seeds 200 --ops 60`): **200/200 passed**, covering 2,268 simulated power-loss crashes, 1,222 compactions, 486 intermediate `op_seq` cuts, 567 torn WALs, and 553 unsynced-write rollbacks — zero false positives and no upstream defects observed under the durable-metadata model.
+  - **Injected fault negative controls**: `--mode missing-wal-sync` (`ddmin` shrinks 25 -> 2 ops in 31 trials, exports JSONL) and `--mode missing-dir-sync` (atomic POSIX rename rollback of `CURRENT` when directory metadata fsync is omitted; shrinks 25 -> 1 op).
 
-**Scope.** The workload uses one foreground writer and a real FIFO worker for background tasks. File operations are serialized. The harness drains the worker between compaction workload writes and tests recovery from copied disk states. OS thread scheduling, lock contention and whole-trace determinism are outside this experiment. The single-directory adapter models durable rename and unlink, snapshots readers at open, and leaves the clock to LevelDB. It does not simulate directory sync loss or a physical power cut inside a rename.
+**Scope.** Foreground DB operations run serially while `Env::Schedule()` callbacks run on a dedicated FIFO worker thread with serialized `VirtualDisk` I/O and worker draining between workload steps and compaction snapshots. OS thread scheduling and lock contention are outside this harness, and `DiskEnv` models a single directory without simulating physical power loss inside a POSIX rename.
 
 ## Adopt in Existing C++ Projects (No Coroutine Rewrite Required)
 
@@ -122,6 +123,7 @@ cmake --install build --prefix build/install
 
 CMake options:
 - `-DDETLOOM_BUILD_NURAFT_SHOWCASE=ON` — fetches unmodified `eBay/NuRaft` at pinned commit `063bb93e5d56200e75209c7651de39e44bfc2694` (`GIT_SHALLOW FALSE`) and builds `nuraft_dst_showcase` (off by default to keep core offline/zero-dep). Optional offline override: `-DDETLOOM_NURAFT_SOURCE_DIR=/path/to/NuRaft`.
+- `-DDETLOOM_BUILD_LEVELDB_SHOWCASE=ON` — fetches unmodified `google/leveldb` 1.23 at pinned commit `99b3c03b3284f5886f9ef9a4ef703d57373e61be` (`GIT_SHALLOW FALSE`) and builds `leveldb_recovery` and `leveldb_crash_fuzz`. Optional offline override: `-DDETLOOM_LEVELDB_SOURCE_DIR=/path/to/leveldb`.
 - `-DDETLOOM_WERROR=ON` — treat warnings as errors.
 - `-DDETLOOM_SANITIZERS=ON` — enable ASan + UBSan (GCC/Clang).
 - `-DDETLOOM_BUILD_TESTS=OFF` / `-DDETLOOM_BUILD_EXAMPLES=OFF`.

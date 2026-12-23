@@ -5,10 +5,14 @@
 
 #include <algorithm>
 #include <condition_variable>
+#include <cstdint>
 #include <cstring>
 #include <deque>
 #include <functional>
 #include <mutex>
+#include <set>
+#include <string>
+#include <string_view>
 #include <thread>
 
 namespace leveldb_demo {
@@ -41,9 +45,15 @@ public:
 };
 
 class DiskEnv final : public EnvWrapper {
+    struct PathLock final : public FileLock {
+        std::string path;
+        explicit PathLock(std::string p) : path(std::move(p)) {}
+    };
+
     VirtualDisk& disk_;
     std::mutex io_;
-    bool locked_ = false;
+    std::set<std::string> locked_paths_;
+    uint64_t op_seq_ = 0;
     std::mutex queue_mutex_;
     std::condition_variable changed_;
     std::deque<std::function<void()>> queue_;
@@ -75,7 +85,9 @@ class DiskEnv final : public EnvWrapper {
         Status Append(const Slice& data) override {
             std::lock_guard lock(env_.io_);
             if (!env_.disk_.append_sync(path_, data.ToString())) return Status::IOError(path_);
+            const uint64_t seq = ++env_.op_seq_;
             env_.observe("append", path_, env_.disk_);
+            env_.observe_seq(seq, "append", path_, env_.disk_);
             return Status::OK();
         }
         Status Flush() override { return Status::OK(); }
@@ -84,7 +96,9 @@ class DiskEnv final : public EnvWrapper {
             std::lock_guard lock(env_.io_);
             if (env_.omit_wal_sync && path_.ends_with(".log")) return Status::OK();
             if (!env_.disk_.fsync_sync(path_)) return Status::IOError(path_);
+            const uint64_t seq = ++env_.op_seq_;
             env_.observe("sync", path_, env_.disk_);
+            env_.observe_seq(seq, "sync", path_, env_.disk_);
             return Status::OK();
         }
     };
@@ -110,8 +124,16 @@ class DiskEnv final : public EnvWrapper {
 public:
     // Configure only while idle. Observers run under the disk lock.
     bool omit_wal_sync = false;
+    bool durable_metadata = true; // Set false to simulate missing dir-fsync on RenameFile/RemoveFile
     std::function<void(std::string_view, const std::string&, const VirtualDisk&)> observe =
         [](auto, const auto&, const auto&) {};
+    std::function<void(uint64_t, std::string_view, const std::string&, const VirtualDisk&)> observe_seq =
+        [](auto, auto, const auto&, const auto&) {};
+
+    uint64_t op_seq() {
+        std::lock_guard lock(io_);
+        return op_seq_;
+    }
 
     explicit DiskEnv(VirtualDisk& disk) : EnvWrapper(Env::Default()), disk_(disk),
         worker_([this] { work(); }) {}
@@ -157,8 +179,9 @@ public:
     Status GetChildren(const std::string& dir, std::vector<std::string>* out) override {
         std::lock_guard lock(io_);
         out->clear();
+        const std::string prefix = (!dir.empty() && dir.back() == '/') ? dir : (dir + "/");
         for (const auto& p : disk_.list_files())
-            if (p.starts_with(dir + "/")) out->push_back(p.substr(dir.size() + 1));
+            if (p.starts_with(prefix)) out->push_back(p.substr(prefix.size()));
         return Status::OK();
     }
     Status GetFileSize(const std::string& p, uint64_t* size) override {
@@ -170,16 +193,24 @@ public:
     }
     Status RenameFile(const std::string& from, const std::string& to) override {
         std::lock_guard lock(io_);
-        // Durable atomic metadata model. Never flush unrelated dirty WALs.
-        if (!disk_.rename_file_sync(from, to) || !disk_.fsync_sync(to) ||
-            !disk_.fsync_sync(from)) return Status::IOError(to);
+        if (!disk_.rename_file_sync(from, to)) return Status::IOError(to);
+        if (durable_metadata) {
+            // Durable atomic metadata model. Never flush unrelated dirty WALs.
+            if (!disk_.fsync_sync(to) || !disk_.fsync_sync(from)) return Status::IOError(to);
+        }
+        const uint64_t seq = ++op_seq_;
         observe("rename", to, disk_);
+        observe_seq(seq, "rename", to, disk_);
         return Status::OK();
     }
     Status RemoveFile(const std::string& p) override {
         std::lock_guard lock(io_);
         if (!disk_.exists(p)) return Status::NotFound(p);
-        if (!disk_.remove_file_sync(p) || !disk_.fsync_sync(p)) return Status::IOError(p);
+        if (!disk_.remove_file_sync(p)) return Status::IOError(p);
+        if (durable_metadata && !disk_.fsync_sync(p)) return Status::IOError(p);
+        const uint64_t seq = ++op_seq_;
+        observe("remove", p, disk_);
+        observe_seq(seq, "remove", p, disk_);
         return Status::OK();
     }
     Status CreateDir(const std::string&) override { return Status::OK(); }
@@ -191,15 +222,15 @@ public:
     Status LockFile(const std::string& p, FileLock** out) override {
         std::lock_guard lock(io_);
         *out = nullptr;
-        if (locked_) return Status::IOError(p);
-        locked_ = true;
-        *out = new FileLock;
+        if (!locked_paths_.insert(p).second) return Status::IOError(p);
+        *out = new PathLock(p);
         return Status::OK();
     }
     Status UnlockFile(FileLock* token) override {
         std::lock_guard lock(io_);
-        delete token;
-        locked_ = false;
+        auto* pl = static_cast<PathLock*>(token);
+        if (pl) locked_paths_.erase(pl->path);
+        delete pl;
         return Status::OK();
     }
 };

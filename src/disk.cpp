@@ -460,8 +460,9 @@ DiskResult VirtualDisk::rename_file_sync(const std::string& old_path, const std:
         return DiskResult{err, 0};
     }
     const size_t nbytes = cur->size();
-    page_cache_[new_path] = DirtyEntry{std::move(*cur), 0, {}, true};
-    page_cache_[old_path] = DirtyEntry{std::nullopt, 0, {}, true};
+    const bool source_durable = !page_cache_.contains(old_path) && durable_files_.contains(old_path);
+    page_cache_[new_path] = DirtyEntry{std::move(*cur), 0, {}, true, source_durable};
+    page_cache_[old_path] = DirtyEntry{std::nullopt, 0, {}, true, false};
     trace_.record(scheduler_.now(), TraceKind::DiskWrite, host_name_, new_path,
                   "rename_from=" + old_path);
     return DiskResult{DiskError::Ok, nbytes};
@@ -524,7 +525,8 @@ void VirtualDisk::on_host_crash() {
             trace_.record(now, TraceKind::DiskCorrupt, host_name_, path, "crash_reordered_persist");
             continue;
         }
-        if (entry.data.has_value() && cfg_.torn_write_rate > 0.0 && rng_.chance(cfg_.torn_write_rate)) {
+        if (!entry.atomic_rename && entry.data.has_value() && cfg_.torn_write_rate > 0.0 &&
+            rng_.chance(cfg_.torn_write_rate)) {
             auto dit = durable_files_.find(path);
             if (!entry.full_rewrite && dit != durable_files_.end()) {
                 // Dirty-extent torn write: preserve all untouched durable bytes (never truncating tail on pwrite).

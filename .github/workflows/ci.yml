@@ -176,10 +176,12 @@ jobs:
             sanitizers: "OFF"
     steps:
       - uses: actions/checkout@v4
-      - name: Build LevelDB and the recovery harness
+      - name: Build LevelDB and the recovery & fuzz harnesses
         shell: bash
+        env:
+          MSYS_NO_PATHCONV: 1
         run: |
           cmake -S . -B build-leveldb -DCMAKE_BUILD_TYPE=${{ matrix.config }} -DDETLOOM_WERROR=ON -DDETLOOM_SANITIZERS=${{ matrix.sanitizers }} -DDETLOOM_BUILD_LEVELDB_SHOWCASE=ON
-          cmake --build build-leveldb --config ${{ matrix.config }} --target leveldb_recovery --parallel
-      - name: Verify crash recovery and the missing-sync control
-        run: ctest --test-dir build-leveldb -C ${{ matrix.config }} -R '^detloom_leveldb_' --no-tests=error --output-on-failure
+          cmake --build build-leveldb --config ${{ matrix.config }} --target leveldb_recovery leveldb_crash_fuzz --parallel
+      - name: Verify crash recovery, CLI verdicts, and randomized crash fuzzing
+        run: ctest --test-dir build-leveldb -C ${{ matrix.config }} -R '^detloom_leveldb_' --no-tests=error --timeout 120 --output-on-failure

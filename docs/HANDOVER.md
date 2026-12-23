@@ -2,7 +2,7 @@
 
 - **Project**: DetLoom (Zero-Dependency C++20 Deterministic Simulation Testing Library)
 - **Local Path**: `D:\Workspace\SimLoom`
-- **Status**: v1.0.0 + Unmodified `eBay/NuRaft @ 063bb93e5d56200e75209c7651de39e44bfc2694` DST Showcase (Phase 1 hardening verified: 58/58 Release+WERROR build, 11/11 CTest passing)
+- **Status**: v1.0.0 + Phase 1 (`eBay/NuRaft @ 063bb93e`) CI green + Phase 2 (`google/leveldb @ 99b3c03b`) targeted crash recovery & automated crash-consistency fuzzer (`leveldb_crash_fuzz`)
 - **Last Updated**: 2026-12-23
 
 ## Current working tree
@@ -139,10 +139,12 @@ ctest --test-dir build-nuraft -R detloom_nuraft_showcase --output-on-failure
 - Re-run clean Release builds (`-DDETLOOM_WERROR=ON`) and full CTest (core + `detloom_nuraft_showcase`) after the 2026-12-23 P1/P2 review hardening edits (not yet compiled/executed since local shell execution was unavailable during the edit pass).
 - Verify whether `nuraft_dst_showcase` Seed 10 trace fingerprint (`0x898d3339f34f7a4f`) changes after adding `fsync_sync(tmp)` and crash-time `inflight_rpcs` cleanup; if so, refresh the exact fingerprint line in `README.md` and `docs/CASE_STUDY_NURAFT.md`.
 
-## LevelDB recovery milestone
+## LevelDB crash-consistency & automated fuzzer milestone
 
-See the [build commands and recovery contract](../README.md#leveldb-crash-recovery). The opt-in target pins LevelDB 1.23. [DBImpl](https://github.com/google/leveldb/blob/99b3c03b3284f5886f9ef9a4ef703d57373e61be/db/db_impl.cc) waits for background work in MakeRoomForWrite, manual compaction and shutdown. The adapter runs Schedule callbacks on a separate FIFO worker. Running them inline risks mutex reentry. Dispatching them on a blocked simulation thread prevents progress.
+See the [build commands and recovery contract](../README.md#leveldb-crash-consistency--automated-fuzzing). The opt-in target pins unmodified Google LevelDB 1.23 (`99b3c03b3284f5886f9ef9a4ef703d57373e61be`, `GIT_SHALLOW FALSE`, `-fno-sanitize=vptr` under UBSan + `-fno-rtti`). [DBImpl](https://github.com/google/leveldb/blob/99b3c03b3284f5886f9ef9a4ef703d57373e61be/db/db_impl.cc) waits for background work in `MakeRoomForWrite`, manual compaction, and shutdown; `DiskEnv` runs `Env::Schedule()` callbacks on a dedicated FIFO worker thread with serialized `VirtualDisk` I/O and per-path `LockFile` tracking.
 
-The 60-second CTest exercises WAL tears, an omitted sync, table rewrites, manifest updates and CURRENT replacement. Images copy VirtualDisk data and RNG state but share scheduler and trace references. Keep the owning Sim alive and run recoveries serially after draining the source worker. The current test uses fresh DB objects and disables create_if_missing on every recovery.
-
-Further work includes modeling directory durability independently, exercising overwrite/delete histories, and exporting replayable disk images. Thread-level deterministic scheduling remains outside this milestone.
+- `leveldb_recovery` (`detloom_leveldb_recovery`): targeted WAL tear (8 seeds, 2 crash/reopen cycles), injected missing WAL sync, and 15 compaction/MANIFEST/CURRENT crash cuts.
+- `leveldb_crash_fuzz` (`detloom_leveldb_cli`, `detloom_leveldb_fuzz`): randomized `Put`/`Delete`/`WriteBatch`/`CompactRange`/live-crash/`op_seq`-cut generator + sound prefix-atomic oracle + `[REPLAY MATCH]` + Zeller `ddmin` workload shrinker + JSONL trace export + `INCONCLUSIVE` guards + injected `missing-wal-sync` and `missing-dir-sync` negative controls.
+- Core `VirtualDisk` fix: `rename_file_sync()` now marks renames of an already-durable (`fsync`ed) source with `atomic_rename = true` so `on_host_crash()` rolls back or persists atomically under POSIX semantics instead of falsely tearing a renamed file (`test_virtual_disk_atomic_rename_never_tears_durable_source`).
+- Local MinGW GCC 15.2.0 Release + `-DDETLOOM_WERROR=ON` baseline: 12/12 CTest passing; 200-seed fuzz campaign (`--ops 60`) passed 200/200 (2,268 crashes, 1,222 compactions, 486 `op_seq` cuts, 567 torn WALs, 553 unsynced rollbacks); `missing-wal-sync` shrank `25 -> 2` ops and rendered 56 JSONL events cleanly via `tools/render_trace.py`; `missing-dir-sync` shrank `25 -> 1` op with atomic `CURRENT` rollback.
+- Scope boundary: OS thread scheduling determinism remains outside this milestone; `op_seq` cuts are captured during foreground-blocked `CompactRange()` to preserve deterministic replay.

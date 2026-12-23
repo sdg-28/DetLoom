@@ -241,11 +241,38 @@ static void test_virtual_disk_sync_api_crash_and_rename() {
     std::cout << "[PASS] test_virtual_disk_sync_api_crash_and_rename\n";
 }
 
+static void test_virtual_disk_atomic_rename_never_tears_durable_source() {
+    Sim sim(505);
+    DiskFaultConfig dcfg;
+    dcfg.torn_write_rate = 1.0;
+    dcfg.crash_reorder_rate = 0.0;
+    sim.set_disk_fault_config(dcfg);
+
+    sim.register_host("store", [](HostContext& ctx) -> Task {
+        auto d = ctx.disk();
+        CHECK(d.write_file_sync("CURRENT", "MANIFEST-000001\n").ok());
+        CHECK(d.fsync_sync("CURRENT").ok());
+        CHECK(d.write_file_sync("000002.dbtmp", "MANIFEST-000002\n").ok());
+        CHECK(d.fsync_sync("000002.dbtmp").ok());
+        // Rename already-durable source without dir-fsync: crash must roll back atomically, never tear.
+        CHECK(d.rename_file_sync("000002.dbtmp", "CURRENT").ok());
+        co_await ctx.sleep(50_ms);
+    });
+
+    sim.run_for(10_ms);
+    sim.crash("store");
+    auto durable = sim.host_disk("store")->read_durable_sync("CURRENT");
+    CHECK(durable.has_value() && *durable == "MANIFEST-000001\n");
+    CHECK(sim.host_disk("store")->stats().torn_writes == 0);
+    std::cout << "[PASS] test_virtual_disk_atomic_rename_never_tears_durable_source\n";
+}
+
 int main() {
     test_virtual_disk_fsync_rollback_and_torn_write();
     test_virtual_disk_torn_write_strict_lower_bound_and_self_rename();
     test_virtual_disk_pwrite_torn_write_preserves_untouched_tail();
     test_virtual_disk_sync_api_crash_and_rename();
-    std::cout << "tests/test_disk.cpp: " << 4 << " tests passed.\n";
+    test_virtual_disk_atomic_rename_never_tears_durable_source();
+    std::cout << "tests/test_disk.cpp: " << 5 << " tests passed.\n";
     return 0;
 }

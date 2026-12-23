@@ -153,6 +153,7 @@ private:
         size_t stable_prefix_len = 0;    // previously fsynced prefix protected during append torn writes
         std::vector<DirtyRange> dirty_ranges; // modified byte extents for accurate pwrite torn writes
         bool full_rewrite = false;       // true for write_file/ftruncate/rename
+        bool atomic_rename = false;      // true when renamed from an already-durable (fsynced) source
     };
 
     Duration sample_io_latency();
