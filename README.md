@@ -22,11 +22,11 @@ Under shifting quorum partitions (`FaultAction::PartitionGroup`), host pauses, a
 [INVARIANT VIOLATION IN SIMULATION]
   Failing seed : 10
   Failed at    : 7743.38 ms (virtual time)
-  Fingerprint  : 0x102dfc0973e29a50
+  Fingerprint  : 0xc9963df68de5e5e4
   Violation    : RaftStateMachineSafety: State Machine Safety violated at log_idx=217:
                  node n1 committed 'k1=v257_n1_t4' (term 4 @ 6584.98ms),
                  but node n5 committed 'k1=v269_n5_t5' (term 5 @ 7743.38ms)
-  Replay check : 0x102dfc0973e29a50 [REPLAY MATCH]
+  Replay check : 0xc9963df68de5e5e4 [REPLAY MATCH]
 
 [SHRINKING FAULT SCHEDULE WITH ddmin...]
   Reduced faults: 23 -> 18 events (186 ddmin trials)
@@ -45,7 +45,7 @@ sequenceDiagram
     n5->>n5: Term 5: appends conflicting log_idx=217 (k1=v269_n5_t5)
     n1->>peers: Commits log_idx=217 (k1=v257_n1_t4 @ 6584.98ms)
     n5->>peers: Later commits log_idx=217 (k1=v269_n5_t5 @ 7743.38ms)
-    Note over n1,n5: RaftStateMachineSafety violation detected & replayed (0x102dfc0973e29a50)
+    Note over n1,n5: RaftStateMachineSafety violation detected & replayed (0xc9963df68de5e5e4)
 ```
 
 > **Scope & Modeling Note:** This showcase verifies deterministic reproduction inside DetLoom's simulation model using the unmodified NuRaft consensus core (`063bb93e5d56200e75209c7651de39e44bfc2694`). The adapter models RPC over DetLoom's simulated UDP transport (65ms timeout, packet reordering/drops), sets `max_append_size=1`, and uses virtual timers and `VirtualDisk`. It does **not** claim equivalence to every production Asio/TCP NuRaft deployment, nor independent third-party confirmation of an upstream CVE. See [`docs/CASE_STUDY_NURAFT.md`](docs/CASE_STUDY_NURAFT.md) for full details, verdict classification (`[INVARIANT VIOLATION IN SIMULATION]` vs `[INJECTED DURABILITY FAULT]` vs `AdapterError` vs `INCONCLUSIVE`), and modeling assumptions.
@@ -60,7 +60,7 @@ cmake --build build-nuraft --target nuraft_dst_showcase --parallel
 ./build-nuraft/showcase/nuraft/nuraft_dst_showcase --mode chaos --seeds 25 --threads 2 --trace-out nuraft_bug.jsonl
 python3 tools/render_trace.py nuraft_bug.jsonl -o nuraft_bug.html
 
-# Run injected missing-fsync durability fault scenario (Seed 4, 0xe336d4399f4e9635)
+# Run injected missing-fsync durability fault scenario (Seed 4, 0x79158909e3749107)
 ./build-nuraft/showcase/nuraft/nuraft_dst_showcase --mode missing-fsync --seeds 20 --threads 2 --no-shrink
 ```
 

@@ -11,7 +11,7 @@ To keep claims strictly aligned with verifiable evidence, this case study separa
 | Statement | Status in This Repository |
 | --- | --- |
 | Unmodified `eBay/NuRaft` core at pinned commit `063bb93e5d56200e75209c7651de39e44bfc2694` is compiled verbatim | **Verified** (`showcase/nuraft/CMakeLists.txt`, `GIT_SHALLOW FALSE`, 0 upstream files edited) |
-| Under DetLoom's deterministic simulation adapter, a `RaftStateMachineSafety` conflict is consistently observed and replayed | **Verified** (Seed 10, `log_idx=217`, fingerprint `0x102dfc0973e29a50`, `[REPLAY MATCH]`, plus `ddmin` shrink & CI regression) |
+| Under DetLoom's deterministic simulation adapter, a `RaftStateMachineSafety` conflict is consistently observed and replayed | **Verified** (Seed 10, `log_idx=217`, fingerprint `0xc9963df68de5e5e4`, `[REPLAY MATCH]`, plus `ddmin` shrink & CI regression) |
 | DetLoom's simulation model is identical to every production Asio/TCP NuRaft deployment | **Not claimed** (see modeling differences below) |
 | Independent third-party / upstream maintainer confirmation of root cause and fix | **Not yet established** (code-inspection hypothesis documented below; no upstream CVE claimed) |
 
@@ -87,11 +87,11 @@ python3 tools/render_trace.py nuraft_seed10.jsonl -o nuraft_seed10.html
 [INVARIANT VIOLATION IN SIMULATION]
   Failing seed : 10
   Failed at    : 7743.38 ms (virtual time)
-  Fingerprint  : 0x102dfc0973e29a50
+  Fingerprint  : 0xc9963df68de5e5e4
   Violation    : RaftStateMachineSafety: State Machine Safety violated at log_idx=217:
                  node n1 committed 'k1=v257_n1_t4' (term 4 @ 6584.98ms),
                  but node n5 committed 'k1=v269_n5_t5' (term 5 @ 7743.38ms)
-  Replay check : 0x102dfc0973e29a50 [REPLAY MATCH]
+  Replay check : 0xc9963df68de5e5e4 [REPLAY MATCH]
 
 [SHRINKING FAULT SCHEDULE WITH ddmin...]
   Reduced faults: 23 -> 18 events (186 ddmin trials)
@@ -109,12 +109,12 @@ python3 tools/render_trace.py nuraft_seed10.jsonl -o nuraft_seed10.html
 
 [INJECTED DURABILITY FAULT]
   Failing seed : 4
-  Failed at    : 6117.64 ms (virtual time)
-  Fingerprint  : 0xe336d4399f4e9635
+  Failed at    : 6101.55 ms (virtual time)
+  Fingerprint  : 0x79158909e3749107
   Violation    : RaftStateMachineSafety: State Machine Safety violated at log_idx=98:
                  node n4 committed 'k2=v99_n4_t5' (term 5 @ 2883.22ms),
-                 but node n5 committed 'k1=v140_n5_t16' (term 16 @ 6117.64ms)
-  Replay check : 0xe336d4399f4e9635 [REPLAY MATCH]
+                 but node n5 committed 'k1=v140_n5_t16' (term 16 @ 6101.55ms)
+  Replay check : 0x79158909e3749107 [REPLAY MATCH]
 ```
 
 ---

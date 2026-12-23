@@ -520,15 +520,15 @@ public:
     }
 
     nuraft::ptr<nuraft::cluster_config> load_config() override {
-        auto data = disk_.read_file_sync(kConfigFile);
-        if (data && !data->empty()) {
+        auto payload = read_framed_file(kConfigFile);
+        if (payload && !payload->empty()) {
             try {
-                auto buf = nuraft::buffer::alloc(data->size());
-                std::memcpy(buf->data_begin(), data->data(), data->size());
+                auto buf = nuraft::buffer::alloc(payload->size());
+                std::memcpy(buf->data_begin(), payload->data(), payload->size());
                 buf->pos(0);
                 return nuraft::cluster_config::deserialize(*buf);
             } catch (...) {
-                // Torn config file after un-fsynced crash; fall back to default config.
+                // Fall back to default config if NuRaft rejects the payload.
             }
         }
         auto ser = default_config_->serialize();
@@ -549,17 +549,17 @@ public:
     }
 
     nuraft::ptr<nuraft::srv_state> read_state() override {
-        auto data = disk_.read_file_sync(kStateFile);
-        if (!data || data->empty()) {
+        auto payload = read_framed_file(kStateFile);
+        if (!payload || payload->empty()) {
             return nullptr;
         }
         try {
-            auto buf = nuraft::buffer::alloc(data->size());
-            std::memcpy(buf->data_begin(), data->data(), data->size());
+            auto buf = nuraft::buffer::alloc(payload->size());
+            std::memcpy(buf->data_begin(), payload->data(), payload->size());
             buf->pos(0);
             return nuraft::srv_state::deserialize(*buf);
         } catch (...) {
-            // Torn srv_state.bin after un-fsynced crash -> lost term/voted_for!
+            // Torn or invalid srv_state.bin after un-fsynced crash -> lost term/voted_for!
             return nullptr;
         }
     }
@@ -582,16 +582,66 @@ private:
     static constexpr const char* kStateFile = "srv_state.bin";
     static constexpr const char* kConfigFile = "cluster_config.bin";
 
+    static uint64_t fnv1a_64(std::string_view sv) {
+        uint64_t h = 0xcbf29ce484222325ULL;
+        for (char ch : sv) {
+            h ^= static_cast<unsigned char>(ch);
+            h *= 0x100000001b3ULL;
+        }
+        return h;
+    }
+
+    static void append_u64(std::string& out, uint64_t v) {
+        for (int i = 0; i < 8; ++i) {
+            out.push_back(static_cast<char>((v >> (i * 8)) & 0xFFU));
+        }
+    }
+
+    static bool read_u64(std::string_view in, size_t offset, uint64_t& v) {
+        if (offset + 8 > in.size()) return false;
+        v = 0;
+        for (int i = 0; i < 8; ++i) {
+            v |= static_cast<uint64_t>(static_cast<unsigned char>(in[offset + static_cast<size_t>(i)])) << (i * 8);
+        }
+        return true;
+    }
+
+    // Validate explicit [len][fnv1a_64][payload] framing before passing bytes to NuRaft's
+    // deserialize() (whose buffer_serializer::get_cstr() calls unbounded strlen()).
+    std::optional<std::string> read_framed_file(const std::string& path) {
+        auto raw = disk_.read_file_sync(path);
+        if (!raw || raw->size() < 16) return std::nullopt;
+        std::string_view view(*raw);
+        uint64_t len = 0;
+        uint64_t expected_hash = 0;
+        if (!read_u64(view, 0, len) || !read_u64(view, 8, expected_hash)) {
+            return std::nullopt;
+        }
+        if (len != view.size() - 16) {
+            return std::nullopt; // Torn write detected cleanly before deserialization.
+        }
+        std::string_view payload = view.substr(16, static_cast<size_t>(len));
+        if (fnv1a_64(payload) != expected_hash) {
+            return std::nullopt; // Corrupted payload detected cleanly.
+        }
+        return std::string(payload);
+    }
+
     void write_file(const std::string& path, const std::string& bytes) {
+        std::string framed;
+        framed.reserve(16 + bytes.size());
+        append_u64(framed, static_cast<uint64_t>(bytes.size()));
+        append_u64(framed, fnv1a_64(bytes));
+        framed.append(bytes);
         if (durable_fsync_) {
             const std::string tmp = path + ".tmp";
-            if (!disk_.write_file_sync(tmp, bytes).ok()) { error_ = "write_file_sync failed"; return; }
+            if (!disk_.write_file_sync(tmp, framed).ok()) { error_ = "write_file_sync failed"; return; }
             if (!disk_.fsync_sync(tmp).ok()) { error_ = "fsync_sync failed"; return; }
             if (!disk_.rename_file_sync(tmp, path).ok()) { error_ = "rename_file_sync failed"; return; }
             if (!disk_.fsync_sync(path).ok()) { error_ = "fsync_sync failed"; return; }
             if (!disk_.fsync_sync(tmp).ok()) { error_ = "fsync_sync failed"; return; } // Flush rename unlink tombstone so .tmp does not resurrect on crash.
         } else {
-            if (!disk_.write_file_sync(path, bytes).ok()) { error_ = "write_file_sync failed"; return; }
+            if (!disk_.write_file_sync(path, framed).ok()) { error_ = "write_file_sync failed"; return; }
         }
     }
 
