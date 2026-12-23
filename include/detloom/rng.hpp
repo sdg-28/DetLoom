@@ -71,8 +71,8 @@ public:
     // Derives an independent child RNG stream from a string tag to isolate per-host randomness.
     constexpr Rng fork(std::string_view tag) const {
         uint64_t h = 0xcbf29ce484222325ULL ^ state_[0] ^ rotl(state_[2], 19);
-        for (unsigned char c : tag) {
-            h ^= c;
+        for (char ch : tag) {
+            h ^= static_cast<unsigned char>(ch);
             h *= 0x100000001b3ULL;
         }
         return Rng{splitmix64(h)};

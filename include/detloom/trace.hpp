@@ -122,8 +122,8 @@ public:
     // Fast deterministic 64-bit FNV-1a payload hash for content-sensitive trace fingerprints.
     static uint64_t hash_bytes(std::string_view data) noexcept {
         uint64_t h = 0xcbf29ce484222325ULL;
-        for (unsigned char c : data) {
-            h ^= static_cast<uint64_t>(c);
+        for (char ch : data) {
+            h ^= static_cast<uint64_t>(static_cast<unsigned char>(ch));
             h *= 0x100000001b3ULL;
         }
         return h;
@@ -209,8 +209,8 @@ private:
 
     void mix_str(std::string_view s) {
         mix_u64(static_cast<uint64_t>(s.size()));
-        for (unsigned char c : s) {
-            mix_byte(c);
+        for (char ch : s) {
+            mix_byte(static_cast<uint8_t>(static_cast<unsigned char>(ch)));
         }
     }
 };
