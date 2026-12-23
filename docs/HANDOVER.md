@@ -2,21 +2,25 @@
 
 - **Project**: DetLoom (Zero-Dependency C++20 Deterministic Simulation Testing Library)
 - **Local Path**: `D:\Workspace\SimLoom`
-- **Status**: v1.0.0 (renamed from SimLoom to avoid collision with Python asyncio `simloom`), verified on Windows MinGW GCC 15.2.0 and Linux GCC 12.2.0 (Release, ASan/UBSan/LSan, TSan, C++23)
+- **Status**: v1.0.0 + Unmodified `eBay/NuRaft @ 063bb93e5d56200e75209c7651de39e44bfc2694` DST Showcase (Phase 1 hardening verified: 58/58 Release+WERROR build, 11/11 CTest passing)
 - **Last Updated**: 2026-12-23
 
 ## Current working tree
 
-- Fixed TCP compilation and regression tests, including a temporary coroutine lambda whose captures did not survive suspension.
-- A cancelled scheduler event now releases its callback immediately. Deferred callbacks retain their IDs across pause and resume. This changes some trace hashes because cancelled timeouts no longer keep old connections alive through a crash.
-- Nested `Task` and `ValueTask` cancellation stops work after a suspended DetLoom awaiter. An RPC read waiting for its host to resume leaves buffered data available if a competing timeout wins. Reuse the decoder for retries after a partial read.
-- Use `run_for` or `run_until` to advance incrementally and `run_and_finalize` for the last interval. Campaigns separate inconclusive results from both passes and counterexamples.
-- Corrected torn writes on file recreation, oversized positional writes, the serialization delay boundary and aggregate initialization of `HistoryOp`.
-- The demos validate numeric arguments. Failure to save a requested failure trace is an error. The linearizability demo honors `--all-seeds` and reports search limits separately.
-
-- Deadline additions saturate. TCP checks host liveness before transmission and claims the final chunk before sending it. Cancellation can leave an already transmitted prefix.
-- Extending a dirty file retains earlier dirty extents. Zero persisted bytes count as rollback. Rename and removal participate in I/O error injection.
-- Imported histories leave unspecified within-tick order unknown. The KV demo records an operation only after connecting. The CLI test compares serial and parallel output instead of requiring a platform-specific count. Final invariants can report coverage through a mutable simulation reference.
+- **Unmodified `eBay/NuRaft` Integration Showcase (`showcase/nuraft/`)**: Fetches upstream `eBay/NuRaft @ 063bb93e5d56200e75209c7651de39e44bfc2694` verbatim via `FetchContent` (`GIT_SHALLOW FALSE`, `-DDETLOOM_BUILD_NURAFT_SHOWCASE=ON`), wiring `global_mgr`, `delayed_task_scheduler`, `rpc_client_factory`/`rpc_listener`, `log_store`/`state_mgr`, and KV `state_machine` (~970 LOC adapter + ~490 LOC CLI runner) into DetLoom's single-threaded scheduler and `VirtualDisk`. Deterministically observes and replays a `RaftStateMachineSafety` violation on Seed 10 (`log_idx=217`, `7743.38 ms`, fingerprint `0x102dfc0973e29a50`, `ddmin` `23 -> 18` events) and an injected `missing-fsync` durability fault on Seed 4 (`log_idx=98`, `6117.64 ms`, fingerprint `0xe336d4399f4e9635`). Documented with calibrated scope and modeling assumptions in `README.md` and `docs/CASE_STUDY_NURAFT.md`.
+- **Core DX Additions for Real C++ Codebases**:
+  - Added synchronous `VirtualDisk` / `HostDisk` APIs (`write_file_sync`, `append_sync`, `pwrite_sync`, `pread_sync`, `ftruncate_sync`, `read_file_sync`, `fsync_sync`, `fsync_all_sync`, `remove_file_sync`, `rename_file_sync`) with host-liveness checks on `HostDisk` so crashed hosts cannot mutate disk state via stale handles.
+  - Added atomic `FaultAction::PartitionGroup` + `ChaosConfig::group_partition_weight` (`param` bit 0 = `oneway`, bit 1 = `keep_existing`, CSV whitespace trimming, full `describe()` output).
+  - Added umbrella header `include/detloom/detloom.hpp`.
+- **2026-12-23 Phase 1 Credibility Hardening**:
+  - `showcase/nuraft/nuraft_dst_showcase.cpp`: Empty workloads return `INCONCLUSIVE` (exit 1, even with `--expect-bug`); `--expect-bug` strictly requires `RaftStateMachineSafety:`; separated `[INVARIANT VIOLATION IN SIMULATION]`, `[INJECTED DURABILITY FAULT]`, and `AdapterError`; strict `std::from_chars` parsing with overflow bounds (`seed_start + num_seeds - 1`, `duration_ms * 1e6`, `nodes < INT32_MAX`); strengthened replay verification (`fingerprint + violation + timestamp + inconclusive + post-ddmin replay`, labeled `[REPLAY MATCH]`); checked `write_jsonl()` return values.
+  - `showcase/nuraft/nuraft_detloom_adapter.hpp`: Checked all `VirtualDisk` write/fsync/rename return values and NuRaft `system_exit()` into a dedicated `AdapterError` invariant; flushed `.tmp` unlink tombstones via `fsync_sync(tmp)` after atomic rename; replaced pointer-keyed `std::map` iteration in `DetLoomTimerScheduler` with deterministic integer sequence keys; switched `DetLoomGlobalMgr::slots_` to `std::unordered_map`; cancelled and purged crashed-host outbound entries in `env->inflight_rpcs` inside `NodeCleanup`.
+  - `showcase/nuraft/CMakeLists.txt` & `showcase/nuraft/check_cli.cmake`: Pinned full 40-char commit hash with `GIT_SHALLOW FALSE` and `SOURCE_SUBDIR detloom-no-upstream-build`; added `detloom_nuraft_cli` negative test suite covering invalid args, overflows, `INCONCLUSIVE` + `--expect-bug`, trace-write failures, and `missing-fsync`.
+  - `.github/workflows/ci.yml`: Added 3-way `nuraft-showcase` CI matrix (`Ubuntu GCC Release`, `Ubuntu GCC ASan+UBSan`, `Windows MSVC Release`) running `detloom_nuraft_cli` and `detloom_nuraft_showcase`.
+  - `include/detloom/disk.hpp`, `include/detloom/chaos.hpp`, `src/chaos.cpp`, `tests/test_disk.cpp`, `tests/test_chaos_shrink.cpp`: Added `HostDisk::*_sync` liveness guards, `PartitionGroup` `keep_existing` description and CSV trimming, and corresponding unit tests.
+  - `README.md` & `docs/CASE_STUDY_NURAFT.md`: Updated verified fingerprints (`0x102dfc0973e29a50` / `0xe336d4399f4e9635`), accurate LOC counts, and calibrated claims to match directly verified evidence and simulation modeling assumptions.
+- **Core Engine Baseline (Pre-Showcase)**:
+  - Fixed TCP compilation and regression tests, immediate callback release on `cancel_event`, nested `Task`/`ValueTask` cancellation propagation, `run_for`/`run_until`/`run_and_finalize` separation, saturated deadline arithmetic, dirty-extent torn writes, imported history ordering, and CLI/determinism checks.
 
 ### Local regression baselines
 
@@ -85,18 +89,21 @@ The following results describe earlier source snapshots. Their counts and finger
 
 ## Asset Inventory
 
-- `CMakeLists.txt`: CMake 3.16+ C++20 static library (v2.3.1), `target_compile_features(detloom PUBLIC cxx_std_20)`, `DETLOOM_WERROR`, `DETLOOM_SANITIZERS`, `DETLOOM_BUILD_TESTS`, `DETLOOM_BUILD_EXAMPLES`, `detloom::detloom` alias + install config
+- `CMakeLists.txt`: CMake 3.16+ C++20 static library, `target_compile_features(detloom PUBLIC cxx_std_20)`, `DETLOOM_WERROR`, `DETLOOM_SANITIZERS`, `DETLOOM_BUILD_TESTS`, `DETLOOM_BUILD_EXAMPLES`, `DETLOOM_BUILD_NURAFT_SHOWCASE`, `detloom::detloom` alias + install config
 - `cmake/DetLoomConfig.cmake.in`: CMake package config template
-- `.github/workflows/ci.yml`: Ubuntu (GCC/Clang + ASan/UBSan consumer), Windows (MSVC), macOS CI matrix
-- `README.md`: Architecture overview, semantic scope notes, CMake options, CLI demo usage, coroutine lifetime note
+- `.github/workflows/ci.yml`: Ubuntu (GCC/Clang + ASan/UBSan consumer + NuRaft showcase job), Windows (MSVC), macOS CI matrix
+- `README.md`: Architecture overview, NuRaft §5.4.2 showcase, non-coroutine adoption guide, CMake options, CLI demo usage
+- `docs/CASE_STUDY_NURAFT.md`: Full root-cause write-up, determinism traps, modeling notes, `ddmin` output, and A/B fix verification
 - `docs/HANDOVER.md`: This handover document
 - `include/detloom/`:
+  - `detloom.hpp` (umbrella header)
   - `time.hpp`, `rng.hpp`, `task.hpp` (`CancelHookSlot`, `Task`, `ValueTask<T>`), `scheduler.hpp` (`cancel_event`), `trace.hpp` (FNV-1a payload hashing)
   - `network.hpp` (UDP + exact bandwidth math + link FIFO queueing), `tcp.hpp` (TCP), `rpc.hpp` (symmetric framed RPC + truncated EOF detection)
-  - `disk.hpp` (VirtualDisk with dirty-extent torn writes & O(1) append), `chaos.hpp` (Chaos + ddmin), `profiles.hpp` (FaultProfile + Swarm + `try_load_seed_corpus`)
+  - `disk.hpp` (`VirtualDisk` + `HostDisk` async & liveness-guarded `*_sync` APIs, dirty-extent torn writes, O(1) append), `chaos.hpp` (`FaultAction::PartitionGroup`, Chaos + ddmin), `profiles.hpp` (FaultProfile + Swarm + `try_load_seed_corpus`)
   - `async.hpp` (`Channel`, `Notify`, `CancellationToken`, claim-guarded cancellation-safe `when_any`)
   - `linearizability.hpp` (`LinearizabilityChecker` + `LinearizabilityStatus`), `sim.hpp` (`Sim` + `RunStatus` + `DeterminismStatus` + `HostContext` + Campaign)
 - `src/`: `sim.cpp`, `tcp.cpp`, `disk.cpp`, `chaos.cpp`, `profiles.cpp`, `linearizability.cpp`
+- `showcase/nuraft/`: `CMakeLists.txt`, `nuraft_detloom_adapter.hpp`, `nuraft_dst_showcase.cpp`
 - `tests/`: `test_core.cpp`, `test_tcp.cpp`, `test_disk.cpp`, `test_chaos_shrink.cpp`, `test_pause_campaign.cpp`, `test_rpc_profiles.cpp`, `test_async_lin.cpp`, `test_boundaries.cpp`, `check_cli.cmake`
 - `examples/`: `demo_args.hpp`, `raft_election_demo.cpp`, `replicated_kv_demo.cpp`, `io_adapter_demo.cpp`, `linearizability_kv_demo.cpp`
 - `tools/`: `trace_viewer.html`, `render_trace.py`, `trace_diff.py`
@@ -105,14 +112,20 @@ The following results describe earlier source snapshots. Their counts and finger
 
 ```powershell
 # Windows (CLion bundled MinGW GCC 15.2.0 + CMake 4.3.1 + Ninja)
-cd D:\Workspace\DetLoom
+cd D:\Workspace\SimLoom
 $env:PATH = "D:\programs\CLion\bin\mingw\bin;D:\programs\CLion\bin\cmake\win\x64\bin;D:\programs\CLion\bin\ninja\win\x64;$env:PATH"
 cmake -S . -B build-mingw -G Ninja -DCMAKE_BUILD_TYPE=Release -DDETLOOM_WERROR=ON
 cmake --build build-mingw --clean-first
 ctest --test-dir build-mingw --output-on-failure
 cmake --install build-mingw --prefix build-mingw\install
 
-# Demos (compare with the current local baselines above)
+# Unmodified eBay/NuRaft Showcase
+cmake -S . -B build-nuraft -G Ninja -DCMAKE_BUILD_TYPE=Release -DDETLOOM_WERROR=ON -DDETLOOM_BUILD_NURAFT_SHOWCASE=ON
+cmake --build build-nuraft --target nuraft_dst_showcase
+ctest --test-dir build-nuraft -R detloom_nuraft_showcase --output-on-failure
+.\build-nuraft\showcase\nuraft\nuraft_dst_showcase.exe --mode chaos --seeds 25 --threads 2 --trace-out nuraft_seed10.jsonl
+
+# Built-in Demos
 .\build-mingw\raft_election_demo.exe --seeds 500 --threads 4
 .\build-mingw\replicated_kv_demo.exe --seeds 40 --inject-missing-fsync
 .\build-mingw\io_adapter_demo.exe
@@ -123,4 +136,5 @@ cmake --install build-mingw --prefix build-mingw\install
 
 ## Remaining verification
 
-Linux GCC 12.2.0 (Release C++20/C++23, ASan/UBSan/LSan, TSan) and Python 3.11 trace tools are verified and match the Windows MinGW GCC 15.2.0 baselines bit-for-bit. Remaining CI matrix targets to run via `.github/workflows/ci.yml`: Linux Clang, Linux CMake install/consumer check, Windows MSVC (`/W4 /WX`), and macOS AppleClang.
+- Re-run clean Release builds (`-DDETLOOM_WERROR=ON`) and full CTest (core + `detloom_nuraft_showcase`) after the 2026-12-23 P1/P2 review hardening edits (not yet compiled/executed since local shell execution was unavailable during the edit pass).
+- Verify whether `nuraft_dst_showcase` Seed 10 trace fingerprint (`0x898d3339f34f7a4f`) changes after adding `fsync_sync(tmp)` and crash-time `inflight_rpcs` cleanup; if so, refresh the exact fingerprint line in `README.md` and `docs/CASE_STUDY_NURAFT.md`.

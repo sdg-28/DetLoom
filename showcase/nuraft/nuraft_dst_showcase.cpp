@@ -1,11 +1,13 @@
 #include "nuraft_detloom_adapter.hpp"
 
+#include <charconv>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <iomanip>
 #include <iostream>
 #include <memory>
+#include <limits>
 #include <optional>
 #include <sstream>
 #include <string>
@@ -44,9 +46,23 @@ void print_usage(const char* prog) {
         << "  --duration-ms <N>                    Virtual simulation horizon ms (default: 8000)\n"
         << "  --no-shrink                          Skip ddmin fault schedule shrinking\n"
         << "  --trace-out <path.jsonl>             Export minimized failing trace to JSONL\n"
-        << "  --expect-bug                         Exit 0 if a real safety violation is reproduced\n"
+        << "  --expect-bug                         Exit 0 if RaftStateMachineSafety is reproduced\n"
         << "  --verbose                            Print NuRaft INFO/WARN logs to stderr\n"
         << "  -h, --help                           Show this help\n";
+}
+
+template <typename T>
+bool parse_int_strict(std::string_view sv, T& out) {
+    if (sv.empty()) return false;
+    T parsed = 0;
+    const char* begin = sv.data();
+    const char* end = sv.data() + sv.size();
+    auto res = std::from_chars(begin, end, parsed);
+    if (res.ec != std::errc{} || res.ptr != end) {
+        return false;
+    }
+    out = parsed;
+    return true;
 }
 
 bool parse_args(int argc, char** argv, ShowcaseOptions& opt) {
@@ -62,19 +78,44 @@ bool parse_args(int argc, char** argv, ShowcaseOptions& opt) {
             print_usage(argv[0]);
             std::exit(0);
         } else if (arg == "--mode" && next_val(val)) {
+            if (val != "chaos" && val != "replay" && val != "missing-fsync") {
+                std::cerr << "Invalid --mode: " << val
+                          << " (expected chaos, replay, or missing-fsync)\n";
+                return false;
+            }
             opt.mode = std::string(val);
         } else if (arg == "--seed" && next_val(val)) {
-            opt.seed_start = std::stoull(std::string(val));
+            if (!parse_int_strict(val, opt.seed_start)) {
+                std::cerr << "Invalid --seed value: " << val << "\n";
+                return false;
+            }
         } else if (arg == "--seeds" && next_val(val)) {
-            opt.num_seeds = std::stoull(std::string(val));
+            if (!parse_int_strict(val, opt.num_seeds) || opt.num_seeds == 0) {
+                std::cerr << "Invalid --seeds value (must be >= 1): " << val << "\n";
+                return false;
+            }
         } else if (arg == "--threads" && next_val(val)) {
-            opt.threads = static_cast<size_t>(std::stoull(std::string(val)));
+            uint64_t t = 0;
+            if (!parse_int_strict(val, t) || t == 0 || t > std::numeric_limits<size_t>::max()) {
+                std::cerr << "Invalid --threads value (must be >= 1): " << val << "\n";
+                return false;
+            }
+            opt.threads = static_cast<size_t>(t);
         } else if (arg == "--nodes" && next_val(val)) {
-            opt.nodes = static_cast<int32_t>(std::stoi(std::string(val)));
+            if (!parse_int_strict(val, opt.nodes) || opt.nodes < 1) {
+                std::cerr << "Invalid --nodes value (must be >= 1): " << val << "\n";
+                return false;
+            }
         } else if (arg == "--max-append-size" && next_val(val)) {
-            opt.max_append_size = static_cast<int32_t>(std::stoi(std::string(val)));
+            if (!parse_int_strict(val, opt.max_append_size) || opt.max_append_size < 1) {
+                std::cerr << "Invalid --max-append-size value (must be >= 1): " << val << "\n";
+                return false;
+            }
         } else if (arg == "--duration-ms" && next_val(val)) {
-            opt.duration_ms = std::stoll(std::string(val));
+            if (!parse_int_strict(val, opt.duration_ms) || opt.duration_ms < 1) {
+                std::cerr << "Invalid --duration-ms value (must be >= 1): " << val << "\n";
+                return false;
+            }
         } else if (arg == "--no-shrink") {
             opt.shrink = false;
         } else if (arg == "--expect-bug") {
@@ -82,13 +123,28 @@ bool parse_args(int argc, char** argv, ShowcaseOptions& opt) {
         } else if (arg == "--verbose") {
             opt.verbose = true;
         } else if (arg == "--trace-out" && next_val(val)) {
+            if (val.empty()) {
+                std::cerr << "--trace-out path must not be empty\n";
+                return false;
+            }
             opt.trace_out = std::string(val);
         } else {
             std::cerr << "Unknown or incomplete argument: " << arg << "\n";
             return false;
         }
     }
+    if (opt.num_seeds - 1 > std::numeric_limits<uint64_t>::max() - opt.seed_start ||
+        opt.num_seeds > std::vector<uint64_t>{}.max_size() ||
+        opt.duration_ms > std::numeric_limits<int64_t>::max() / 1'000'000 ||
+        opt.nodes == std::numeric_limits<int32_t>::max()) {
+        std::cerr << "Invalid campaign range or duration\n";
+        return false;
+    }
     return true;
+}
+
+bool expected_failure(std::string_view reason) {
+    return reason.starts_with("RaftStateMachineSafety:");
 }
 
 Task client_workload_driver(HostContext& ctx, std::shared_ptr<ClusterEnv> env) {
@@ -283,6 +339,7 @@ std::shared_ptr<ClusterEnv> setup_nuraft_scenario(Sim& sim,
     sim.expect_sometimes("nuraft_leader_elected");
     sim.expect_sometimes("nuraft_app_commit");
 
+    sim.add_invariant("AdapterError", [env](const Sim&) { return env->adapter_error; });
     sim.add_invariant("RaftElectionSafety", [env](const Sim&) -> std::optional<std::string> {
         return env->election_violation;
     });
@@ -290,6 +347,10 @@ std::shared_ptr<ClusterEnv> setup_nuraft_scenario(Sim& sim,
         return env->safety_violation;
     });
 
+    sim.add_final_invariant("Workload", [env](Sim& run) -> std::optional<std::string> {
+        if (!env->total_commits) run.mark_inconclusive("no application commits");
+        return std::nullopt;
+    });
     schedule.apply(sim);
     return env;
 }
@@ -323,28 +384,37 @@ int main(int argc, char** argv) {
         (void)sim2.run_and_finalize(horizon);
         const uint64_t fp2 = sim2.trace().fingerprint();
 
+        const bool matched = fp1 == fp2 && sim1.violation() == sim2.violation() &&
+            sim1.now() == sim2.now() && sim1.coverage_counts() == sim2.coverage_counts() &&
+            sim1.inconclusive_reason() == sim2.inconclusive_reason();
         std::cout << "=== DetLoom x eBay/NuRaft Replay (seed=" << opt.seed_start << ") ===\n";
         std::cout << "  Elections: " << env1->leader_elections
                   << " | Writes submitted: " << env1->total_client_writes_submitted
                   << " | App commits: " << env1->total_commits << "\n";
         std::cout << "  Determinism check: fp1=0x" << std::hex << fp1
                   << " fp2=0x" << fp2 << std::dec
-                  << (fp1 == fp2 ? " [BIT-FOR-BIT IDENTICAL]" : " [MISMATCH!]") << "\n";
+                  << (matched ? " [REPLAY MATCH]" : " [MISMATCH!]") << "\n";
 
         if (sim1.violation()) {
             std::cout << "  VIOLATION @ " << std::fixed << std::setprecision(2)
                       << (sim1.now() - TimePoint::epoch()).to_ms() << "ms: " << *sim1.violation() << "\n";
+        } else if (sim1.inconclusive_reason()) {
+            std::cout << "  Status: INCONCLUSIVE (no application commits)\n";
         } else {
             std::cout << "  Status: PASSED (no violation on this seed)\n";
         }
 
         if (!opt.trace_out.empty()) {
-            sim1.trace().write_jsonl(opt.trace_out);
+            if (!sim1.trace().write_jsonl(opt.trace_out)) {
+                std::cerr << "Failed to write JSONL trace to: " << opt.trace_out << "\n";
+                return 2;
+            }
             std::cout << "  Wrote JSONL trace to: " << opt.trace_out << "\n";
         }
 
-        if (fp1 != fp2) return 3;
-        if (opt.expect_bug) return sim1.violation().has_value() ? 0 : 1;
+        if (!matched) return 3;
+        if (sim1.inconclusive_reason()) return 1;
+        if (opt.expect_bug) return sim1.violation() && expected_failure(*sim1.violation()) ? 0 : 1;
         return sim1.violation().has_value() ? 1 : 0;
     }
 
@@ -375,13 +445,21 @@ int main(int argc, char** argv) {
     }
     std::cout << "\n";
 
+    if (!summary.determinism_ok) {
+        std::cerr << "Campaign replay mismatch\n";
+        return 3;
+    }
     if (summary.failures.empty()) {
+        if (!summary.all_passed() || !summary.all_coverage_met()) {
+            std::cerr << "INCONCLUSIVE: insufficient workload coverage\n";
+            return 1;
+        }
         std::cout << "  No violations found in " << summary.seeds_run << " seeds.\n";
         return opt.expect_bug ? 1 : 0;
     }
 
     const CampaignFailure& fail = summary.failures.front();
-    std::cout << "\n[BUG REPRODUCED IN UNMODIFIED UPSTREAM eBay/NuRaft]\n"
+    std::cout << (missing_fsync_mode ? "\n[INJECTED DURABILITY FAULT]\n" : "\n[INVARIANT VIOLATION IN SIMULATION]\n")
               << "  Failing seed : " << fail.seed << "\n"
               << "  Failed at    : " << std::fixed << std::setprecision(2)
               << (fail.failed_at - TimePoint::epoch()).to_ms() << " ms (virtual time)\n"
@@ -395,16 +473,25 @@ int main(int argc, char** argv) {
     (void)setup_nuraft_scenario(verify_sim, opt, orig_sched);
     (void)verify_sim.run_and_finalize(horizon);
     const uint64_t verify_fp = verify_sim.trace().fingerprint();
+    const bool verified = verify_fp == fail.trace_fingerprint &&
+        verify_sim.violation() == fail.reason && verify_sim.now() == fail.failed_at;
     std::cout << "  Replay check : 0x" << std::hex << verify_fp << std::dec
-              << (verify_fp == fail.trace_fingerprint
-                      ? " [BIT-FOR-BIT DETERMINISTIC REPLAY CONFIRMED]"
-                      : " [FINGERPRINT MISMATCH!]")
+              << (verified
+                      ? " [REPLAY MATCH]"
+                      : " [REPLAY MISMATCH!]")
               << "\n";
 
-    if (verify_fp != fail.trace_fingerprint) {
+    if (!verified) {
         return 3;
     }
 
+    if (!expected_failure(fail.reason)) {
+        std::cerr << "Unexpected invariant, expected RaftStateMachineSafety\n";
+        return 1;
+    }
+    auto expected_fp = fail.trace_fingerprint;
+    auto expected_reason = fail.reason;
+    auto expected_at = fail.failed_at;
     FaultSchedule final_sched = orig_sched;
     if (opt.shrink) {
         std::cout << "\n[SHRINKING FAULT SCHEDULE WITH ddmin...]\n";
@@ -421,14 +508,27 @@ int main(int argc, char** argv) {
                   << shrunk.violation_reason << "\n"
                   << "  Minimal fault schedule:\n"
                   << shrunk.minimal_schedule.summary() << "\n";
+        if (!expected_failure(shrunk.violation_reason)) return 3;
+        expected_fp = shrunk.trace_fingerprint;
+        expected_reason = shrunk.violation_reason;
+        expected_at = shrunk.failed_at;
         final_sched = shrunk.minimal_schedule;
     }
 
-    if (!opt.trace_out.empty()) {
+    if (opt.shrink || !opt.trace_out.empty()) {
         Sim trace_sim(fail.seed, /*record_trace_events=*/true);
         (void)setup_nuraft_scenario(trace_sim, opt, final_sched);
         (void)trace_sim.run_and_finalize(horizon);
-        trace_sim.trace().write_jsonl(opt.trace_out);
+        if (trace_sim.violation() != expected_reason || trace_sim.now() != expected_at ||
+            trace_sim.trace().fingerprint() != expected_fp) {
+            std::cerr << "Final schedule replay mismatch\n";
+            return 3;
+        }
+        if (opt.trace_out.empty()) return opt.expect_bug ? 0 : 1;
+        if (!trace_sim.trace().write_jsonl(opt.trace_out)) {
+            std::cerr << "Failed to write JSONL trace to: " << opt.trace_out << "\n";
+            return 2;
+        }
         std::cout << "  Exported trace JSONL: " << opt.trace_out
                   << " (" << trace_sim.trace().event_count() << " events)\n"
                   << "  Render SVG timeline : python3 tools/render_trace.py "

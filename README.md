@@ -2,71 +2,78 @@
 
 [![DetLoom CI](https://github.com/sdg-28/DetLoom/actions/workflows/ci.yml/badge.svg)](https://github.com/sdg-28/DetLoom/actions/workflows/ci.yml)
 
-**Deterministic Simulation Testing (DST) for real C++ distributed systems and storage engines — zero external dependencies, single-threaded bit-for-bit replay across Linux, Windows, and macOS.**
+**Deterministic Simulation Testing (DST) for existing C++ distributed systems and storage engines — zero external dependencies, single-threaded deterministic replay across Linux, Windows, and macOS.**
 
-> **Why another C++ DST library?** Most DST frameworks only ship toy demos. DetLoom is built to plug into **existing, real-world C++ codebases** (including callback-based and synchronous-disk libraries — no coroutine rewrite required) and deterministically catch real consensus and durability bugs.
+> **Design focus:** Many DST frameworks require rewriting the system under test around framework-specific coroutines and only ship synthetic demos. DetLoom provides both C++20 coroutine and synchronous/callback integration seams so existing C++ codebases can run deterministically under network partitions, host pauses, and crash-consistent storage faults.
 
 ---
 
-## Real-World Proof: Catching an Unfixed Raft §5.4.2 Safety Bug in Unmodified `eBay/NuRaft`
+## Real-World Integration Case: Unmodified `eBay/NuRaft` Consensus Core
 
-Using a ~350-line adapter ([`showcase/nuraft/`](showcase/nuraft/)) with **zero modifications to upstream `eBay/NuRaft` (`063bb93`)**, DetLoom runs a 5-node NuRaft cluster single-threaded over simulated shifting network partitions and crash-consistent `VirtualDisk` storage — and **organically discovers a live Raft State Machine Safety violation on Seed 10**:
+[`showcase/nuraft/`](showcase/nuraft/) integrates the unmodified consensus core of [`eBay/NuRaft`](https://github.com/eBay/NuRaft) pinned to full commit `063bb93e5d56200e75209c7651de39e44bfc2694` (fetched verbatim by CMake `FetchContent` with zero source patches) via a self-contained deterministic adapter (~970 LOC in `nuraft_detloom_adapter.hpp` plus a ~490 LOC CLI runner).
+
+Under shifting quorum partitions (`FaultAction::PartitionGroup`), host pauses, and crashes on a 5-node cluster (`max_append_size=1`), the harness deterministically observes and replays a `RaftStateMachineSafety` invariant conflict on **Seed 10** and shrinks the fault schedule with `ddmin`:
 
 ```text
 === DetLoom Real-World DST Showcase: Unmodified eBay/NuRaft ===
-  Mode: chaos | Nodes: 5 | max_append_size: 1 | Seeds: 1..200 | Threads: 4
+  Mode: chaos | Nodes: 5 | max_append_size: 1 | Seeds: 1..25 | Threads: 2
   Completed 10 seeds: 9 passed, 1 failed
 
-[BUG REPRODUCED IN UNMODIFIED UPSTREAM eBay/NuRaft]
+[INVARIANT VIOLATION IN SIMULATION]
   Failing seed : 10
   Failed at    : 7743.38 ms (virtual time)
-  Fingerprint  : 0x898d3339f34f7a4f
+  Fingerprint  : 0x102dfc0973e29a50
   Violation    : RaftStateMachineSafety: State Machine Safety violated at log_idx=217:
                  node n1 committed 'k1=v257_n1_t4' (term 4 @ 6584.98ms),
                  but node n5 committed 'k1=v269_n5_t5' (term 5 @ 7743.38ms)
-  Replay check : 0x898d3339f34f7a4f [BIT-FOR-BIT DETERMINISTIC REPLAY CONFIRMED]
+  Replay check : 0x102dfc0973e29a50 [REPLAY MATCH]
+
+[SHRINKING FAULT SCHEDULE WITH ddmin...]
+  Reduced faults: 23 -> 18 events (186 ddmin trials)
+  Minimal violation @ 7852.67ms: RaftStateMachineSafety: State Machine Safety violated at log_idx=217:
+    node n1 committed 'k1=v257_n1_t4' (term 4 @ 6584.98ms),
+    but node n5 committed 'k1=v269_n5_t5' (term 5 @ 7852.67ms)
 ```
 
 ```mermaid
 sequenceDiagram
     participant n1 as Node n1
-    participant n4 as Nodes n2,n3,n4
+    participant peers as Nodes n2,n3,n4
     participant n5 as Node n5
-    Note over n1,n5: Unmodified eBay/NuRaft @ 063bb93 (5-node cluster, shifting quorum partitions)
-    n1->>n4: Term 4: appends log_idx=217 (k1=v257_n1_t4) on minority
-    n5->>n5: Term 5: elected leader, appends log_idx=217 (k1=v269_n5_t5)
-    n1->>n4: Re-elected in higher term, commits old-term log_idx=217 (violates Raft §5.4.2!)
-    Note over n1,n4: State machine applies k1=v257_n1_t4 at log_idx=217
-    n5->>n4: Term > 5: wins election with newer term at idx=217, overwrites & commits k1=v269_n5_t5
-    Note over n1,n5: SAFETY VIOLATION: n1 committed v257_n1_t4, n5 committed v269_n5_t5 at log_idx=217
+    Note over n1,n5: Unmodified eBay/NuRaft core @ 063bb93e... (DetLoom simulation, Seed 10)
+    n1->>peers: Term 4: appends log_idx=217 (k1=v257_n1_t4)
+    n5->>n5: Term 5: appends conflicting log_idx=217 (k1=v269_n5_t5)
+    n1->>peers: Commits log_idx=217 (k1=v257_n1_t4 @ 6584.98ms)
+    n5->>peers: Later commits log_idx=217 (k1=v269_n5_t5 @ 7743.38ms)
+    Note over n1,n5: RaftStateMachineSafety violation detected & replayed (0x102dfc0973e29a50)
 ```
 
-| Target (`eBay/NuRaft`) | Chaos Campaign (`200 seeds`) | Result |
-| --- | --- | --- |
-| **Unmodified upstream `063bb93`** | 5-node shifting `PartitionGroup` chaos | **Fails on Seed 10** (`RaftStateMachineSafety` at `log_idx=217`, bit-exact replay) |
-| **With 2-line Raft §5.4.2 + `matched_idx_` fix** | Same Seed 10 + 200 seeds | **200 / 200 PASSED** (0 violations) |
+> **Scope & Modeling Note:** This showcase verifies deterministic reproduction inside DetLoom's simulation model using the unmodified NuRaft consensus core (`063bb93e5d56200e75209c7651de39e44bfc2694`). The adapter models RPC over DetLoom's simulated UDP transport (65ms timeout, packet reordering/drops), sets `max_append_size=1`, and uses virtual timers and `VirtualDisk`. It does **not** claim equivalence to every production Asio/TCP NuRaft deployment, nor independent third-party confirmation of an upstream CVE. See [`docs/CASE_STUDY_NURAFT.md`](docs/CASE_STUDY_NURAFT.md) for full details, verdict classification (`[INVARIANT VIOLATION IN SIMULATION]` vs `[INJECTED DURABILITY FAULT]` vs `AdapterError` vs `INCONCLUSIVE`), and modeling assumptions.
 
-### Reproduce It Yourself in 3 Commands
+### Run the NuRaft Showcase
 
 ```bash
 cmake -S . -B build-nuraft -DCMAKE_BUILD_TYPE=Release -DDETLOOM_BUILD_NURAFT_SHOWCASE=ON
 cmake --build build-nuraft --target nuraft_dst_showcase --parallel
+
+# Run simulation chaos + ddmin shrinking + JSONL trace export
 ./build-nuraft/showcase/nuraft/nuraft_dst_showcase --mode chaos --seeds 25 --threads 2 --trace-out nuraft_bug.jsonl
 python3 tools/render_trace.py nuraft_bug.jsonl -o nuraft_bug.html
-```
 
-Read the full root-cause write-up, `ddmin` shrinking output, and determinism lessons in [**`docs/CASE_STUDY_NURAFT.md`**](docs/CASE_STUDY_NURAFT.md).
+# Run injected missing-fsync durability fault scenario (Seed 4, 0xe336d4399f4e9635)
+./build-nuraft/showcase/nuraft/nuraft_dst_showcase --mode missing-fsync --seeds 20 --threads 2 --no-shrink
+```
 
 ---
 
 ## Adopt in Existing C++ Projects (No Coroutine Rewrite Required)
 
-Existing C++ systems (`NuRaft`, `LevelDB`, `RocksDB`, `braft`, `SQLite` VFS) rarely use C++20 coroutines internally. DetLoom provides both **coroutine** and **synchronous / callback** integration seams:
+Existing C++ systems (`NuRaft`, `LevelDB`, `RocksDB`, `SQLite` VFS) typically expose callback or synchronous virtual interfaces rather than C++20 coroutines. DetLoom supports bridging them directly:
 
 - **Timers & Background Workers** → `Scheduler::schedule_host_after(host, delay, cb)` + `cancel_event(id)` (honors `pause_host`/`resume_host` gray failures and `crash`/`restart`).
-- **Synchronous Storage Interfaces** (`log_store`, `Env`, `VFS`) → `HostDisk::write_file_sync` / `pwrite_sync` / `append_sync` / `fsync_sync` / `rename_file_sync` / `read_file_sync` backed by DetLoom's crash-consistent `VirtualDisk` (page cache, crash rollback, torn writes, `crash_reorder_rate`).
+- **Synchronous Storage Interfaces** (`log_store`, `Env`, `VFS`) → liveness-guarded `HostDisk::write_file_sync` / `pwrite_sync` / `append_sync` / `fsync_sync` / `rename_file_sync` / `read_file_sync` backed by DetLoom's crash-consistent `VirtualDisk` (page cache, crash rollback, torn writes, `crash_reorder_rate`).
 - **Network & RPC** → `UdpSocket` / `TcpStream` / `rpc::send_rpc` with partitions, one-way cuts, heavy-tail `LatencyDistribution`, reordering, and automatic SVG trace arrows.
-- **Jepsen-Style Chaos & Shrinking** → `FaultAction::PartitionGroup` + `shrink_fault_schedule` (`ddmin`) shrinks multi-node failure schedules down to minimal atomic quorum cuts.
+- **Quorum Chaos & Shrinking** → `FaultAction::PartitionGroup` + `shrink_fault_schedule` (`ddmin`) shrinks multi-node failure schedules down to minimal atomic group cuts.
 - **Single Umbrella Header** → `#include "detloom/detloom.hpp"`.
 
 ---
@@ -76,9 +83,9 @@ Existing C++ systems (`NuRaft`, `LevelDB`, `RocksDB`, `braft`, `SQLite` VFS) rar
 | Module | What it provides |
 | --- | --- |
 | **Virtual Time & Coroutines** (`time.hpp`, `scheduler.hpp`, `task.hpp`, `async.hpp`) | Deterministic `(time_ns, seq)` scheduler with `cancel_event`, per-host clock drift/jumps, `pause_host`/`resume_host`, `Task` / `ValueTask<T>`, `Channel<T>`, `Notify`, `CancellationToken`, and claim-guarded `when_any`. |
-| **PRNG & Tail Latency** (`rng.hpp`) | SplitMix64 + Xoshiro256\*\* with `Rng::fork(tag)` and libm-free integer `LatencyDistribution` (bit-identical across GCC, Clang, AppleClang, and MSVC). |
+| **PRNG & Tail Latency** (`rng.hpp`) | SplitMix64 + Xoshiro256\*\* with `Rng::fork(tag)` and libm-free integer `LatencyDistribution` (identical across GCC, Clang, AppleClang, and MSVC). |
 | **Virtual Network & RPC** (`network.hpp`, `tcp.hpp`, `rpc.hpp`) | Per-directed-link FIFO bandwidth queueing, UDP (drop/dup/reorder/partition), TCP (backpressure, half-close, crash `RST`), and length-prefixed `rpc::send_rpc` / `rpc::recv_rpc`. |
-| **Crash-Consistent Disk** (`disk.hpp`) | Per-host persistent `VirtualDisk` surviving `crash()`/`restart()` with async **and** `*_sync` APIs, page cache, `fsync`, dirty-extent torn writes, `crash_reorder_rate`, `bit_rot_rate`, `IoError`, and `NoSpace`. |
+| **Crash-Consistent Disk** (`disk.hpp`) | Per-host persistent `VirtualDisk` surviving `crash()`/`restart()` with async **and** liveness-guarded `*_sync` APIs, page cache, `fsync`, dirty-extent torn writes, `crash_reorder_rate`, `bit_rot_rate`, `IoError`, and `NoSpace`. |
 | **Oracles, Chaos & Shrinking** (`linearizability.hpp`, `chaos.hpp`, `profiles.hpp`, `sim.hpp`) | Per-key KV `LinearizabilityChecker` (`Put`/`Get`/`Cas`), `FaultSchedule` with `PartitionGroup` + `ddmin` shrinker, Swarm profiles, multi-core `run_campaign`, and `mark_reached`/`expect_sometimes` coverage assertions. |
 | **Tracing & Diff Tools** (`trace.hpp`, `tools/`) | Streaming 64-bit FNV-1a execution fingerprint, JSONL export, offline interactive SVG viewer (`tools/render_trace.py`), and first-divergence diff (`tools/trace_diff.py`). |
 
@@ -96,7 +103,7 @@ cmake --install build --prefix build/install
 ```
 
 CMake options:
-- `-DDETLOOM_BUILD_NURAFT_SHOWCASE=ON` — fetches unmodified `eBay/NuRaft` via `FetchContent` and builds `nuraft_dst_showcase` (off by default to keep core offline/zero-dep).
+- `-DDETLOOM_BUILD_NURAFT_SHOWCASE=ON` — fetches unmodified `eBay/NuRaft` at pinned commit `063bb93e5d56200e75209c7651de39e44bfc2694` (`GIT_SHALLOW FALSE`) and builds `nuraft_dst_showcase` (off by default to keep core offline/zero-dep). Optional offline override: `-DDETLOOM_NURAFT_SOURCE_DIR=/path/to/NuRaft`.
 - `-DDETLOOM_WERROR=ON` — treat warnings as errors.
 - `-DDETLOOM_SANITIZERS=ON` — enable ASan + UBSan (GCC/Clang).
 - `-DDETLOOM_BUILD_TESTS=OFF` / `-DDETLOOM_BUILD_EXAMPLES=OFF`.

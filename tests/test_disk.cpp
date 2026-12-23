@@ -207,12 +207,15 @@ static void test_virtual_disk_pwrite_torn_write_preserves_untouched_tail() {
 
 static void test_virtual_disk_sync_api_crash_and_rename() {
     Sim sim(404);
-    sim.register_host("store", [](HostContext& ctx) -> Task {
+    std::optional<HostDisk> stale_handle;
+    sim.register_host("store", [&](HostContext& ctx) -> Task {
         auto d = ctx.disk();
+        stale_handle = d;
         CHECK(d.write_file_sync("wal.tmp", "committed_v1").ok());
         CHECK(d.fsync_sync("wal.tmp").ok());
         CHECK(d.rename_file_sync("wal.tmp", "wal.bin").ok());
         CHECK(d.fsync_sync("wal.bin").ok());
+        CHECK(d.fsync_sync("wal.tmp").ok()); // Flush unlink tombstone so wal.tmp does not resurrect.
         // Unflushed overwrite must roll back on crash.
         CHECK(d.write_file_sync("wal.bin", "dirty_unflushed_v2").ok());
         auto cur = d.read_file_sync("wal.bin");
@@ -224,6 +227,17 @@ static void test_virtual_disk_sync_api_crash_and_rename() {
     sim.crash("store");
     auto durable = sim.host_disk("store")->read_durable_sync("wal.bin");
     CHECK(durable.has_value() && *durable == "committed_v1");
+    CHECK(!sim.host_disk("store")->read_durable_sync("wal.tmp").has_value());
+
+    // Stale HostDisk handle from crashed host must reject synchronous I/O cleanly.
+    CHECK(stale_handle.has_value());
+    CHECK(!stale_handle->exists("wal.bin"));
+    CHECK(stale_handle->list_files().empty());
+    CHECK(stale_handle->write_file_sync("wal.bin", "post_crash_mutation").error == DiskError::IoError);
+    CHECK(stale_handle->fsync_all_sync().error == DiskError::IoError);
+    CHECK(!stale_handle->read_file_sync("wal.bin").has_value());
+    auto durable_after = sim.host_disk("store")->read_durable_sync("wal.bin");
+    CHECK(durable_after.has_value() && *durable_after == "committed_v1");
     std::cout << "[PASS] test_virtual_disk_sync_api_crash_and_rename\n";
 }
 

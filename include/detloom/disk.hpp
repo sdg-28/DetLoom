@@ -221,42 +221,58 @@ public:
     }
 
     // Synchronous I/O variants for callback/virtual-interface C++ adapters.
+    // All operations fail cleanly if the owning host has crashed.
     DiskResult write_file_sync(const std::string& path, std::string data) {
+        if (!is_host_alive()) return {DiskError::IoError, 0};
         return disk_->write_file_sync(path, std::move(data));
     }
     DiskResult append_sync(const std::string& path, std::string data) {
+        if (!is_host_alive()) return {DiskError::IoError, 0};
         return disk_->append_sync(path, std::move(data));
     }
     DiskResult pwrite_sync(const std::string& path, size_t offset, std::string data) {
+        if (!is_host_alive()) return {DiskError::IoError, 0};
         return disk_->pwrite_sync(path, offset, std::move(data));
     }
     std::optional<std::string> pread_sync(const std::string& path, size_t offset, size_t length) {
+        if (!is_host_alive()) return std::nullopt;
         return disk_->pread_sync(path, offset, length);
     }
     DiskResult ftruncate_sync(const std::string& path, size_t new_size) {
+        if (!is_host_alive()) return {DiskError::IoError, 0};
         return disk_->ftruncate_sync(path, new_size);
     }
     std::optional<std::string> read_file_sync(const std::string& path) {
+        if (!is_host_alive()) return std::nullopt;
         return disk_->read_file_sync(path);
     }
     DiskResult fsync_sync(const std::string& path) {
+        if (!is_host_alive()) return {DiskError::IoError, 0};
         return disk_->fsync_sync(path);
     }
     DiskResult fsync_all_sync() {
+        if (!is_host_alive()) return {DiskError::IoError, 0};
         return disk_->fsync_all_sync();
     }
     DiskResult remove_file_sync(const std::string& path) {
+        if (!is_host_alive()) return {DiskError::IoError, 0};
         return disk_->remove_file_sync(path);
     }
     DiskResult rename_file_sync(const std::string& old_path, const std::string& new_path) {
+        if (!is_host_alive()) return {DiskError::IoError, 0};
         return disk_->rename_file_sync(old_path, new_path);
     }
 
-    bool exists(const std::string& path) const { return disk_->exists(path); }
-    std::vector<std::string> list_files() const { return disk_->list_files(); }
+    bool exists(const std::string& path) const { return is_host_alive() && disk_->exists(path); }
+    std::vector<std::string> list_files() const { return is_host_alive() ? disk_->list_files() : std::vector<std::string>{}; }
     const VirtualDisk::Stats& stats() const noexcept { return disk_->stats(); }
 
 private:
+    bool is_host_alive() const noexcept {
+        auto alive = host_alive_.lock();
+        return alive && *alive;
+    }
+
     VirtualDisk* disk_ = nullptr;
     std::weak_ptr<bool> host_alive_;
 };

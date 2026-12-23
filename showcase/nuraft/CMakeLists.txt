@@ -3,24 +3,30 @@ include(FetchContent)
 # Optional local override for offline / cached builds:
 #   -DDETLOOM_NURAFT_SOURCE_DIR=/path/to/NuRaft
 set(DETLOOM_NURAFT_SOURCE_DIR "" CACHE PATH "Optional path to an existing unmodified eBay/NuRaft checkout")
-set(DETLOOM_NURAFT_GIT_TAG "063bb93" CACHE STRING "Pinned unmodified upstream eBay/NuRaft commit")
+set(DETLOOM_NURAFT_GIT_TAG "063bb93e5d56200e75209c7651de39e44bfc2694" CACHE STRING "Pinned unmodified upstream eBay/NuRaft commit")
 
 if(DETLOOM_NURAFT_SOURCE_DIR)
     set(NURAFT_SRC_ROOT "${DETLOOM_NURAFT_SOURCE_DIR}")
-    message(STATUS "DetLoom NuRaft showcase: using local unmodified eBay/NuRaft at ${NURAFT_SRC_ROOT}")
+    message(STATUS "DetLoom NuRaft showcase: using local eBay/NuRaft at ${NURAFT_SRC_ROOT}")
 else()
     FetchContent_Declare(
         upstream_nuraft
         GIT_REPOSITORY https://github.com/eBay/NuRaft.git
         GIT_TAG ${DETLOOM_NURAFT_GIT_TAG}
-        GIT_SHALLOW TRUE
+        GIT_SHALLOW FALSE
+        # Populate only. Do not configure the upstream build or its dependencies.
+        SOURCE_SUBDIR detloom-no-upstream-build
     )
-    FetchContent_GetProperties(upstream_nuraft)
-    if(NOT upstream_nuraft_POPULATED)
-        FetchContent_Populate(upstream_nuraft)
+    if(CMAKE_VERSION VERSION_LESS 3.18)
+        FetchContent_GetProperties(upstream_nuraft)
+        if(NOT upstream_nuraft_POPULATED)
+            FetchContent_Populate(upstream_nuraft)
+        endif()
+    else()
+        FetchContent_MakeAvailable(upstream_nuraft)
     endif()
     set(NURAFT_SRC_ROOT "${upstream_nuraft_SOURCE_DIR}")
-    message(STATUS "DetLoom NuRaft showcase: fetched unmodified eBay/NuRaft @ ${DETLOOM_NURAFT_GIT_TAG}")
+    message(STATUS "DetLoom NuRaft showcase: fetched eBay/NuRaft @ ${DETLOOM_NURAFT_GIT_TAG}")
 endif()
 
 # Compile ONLY NuRaft's pure-C++ consensus core (no Asio, no Boost, no OpenSSL, no Zlib).
@@ -88,6 +94,9 @@ target_include_directories(nuraft_dst_showcase SYSTEM PRIVATE
 detloom_set_warnings(nuraft_dst_showcase)
 
 if(DETLOOM_BUILD_TESTS)
+    add_test(NAME detloom_nuraft_cli COMMAND ${CMAKE_COMMAND}
+        -DDEMO=$<TARGET_FILE:nuraft_dst_showcase>
+        -P ${CMAKE_CURRENT_SOURCE_DIR}/check_cli.cmake)
     add_test(NAME detloom_nuraft_showcase
         COMMAND $<TARGET_FILE:nuraft_dst_showcase> --mode chaos --seeds 25 --threads 2 --no-shrink --expect-bug)
 endif()

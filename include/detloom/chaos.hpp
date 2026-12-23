@@ -47,7 +47,12 @@ struct FaultEvent {
     FaultAction action = FaultAction::CrashHost;
     std::string target_a;
     std::string target_b;
-    int64_t param = 0; // nanoseconds for ClockJump, ppm for SetClockDrift
+    // Parameter meaning by action:
+    // - ClockJump / PauseHost: nanoseconds
+    // - SetClockDrift: ppm
+    // - PartitionGroup: bitmask (bit 0 = oneway, bit 1 = keep_existing;
+    //   when bit 1 is 0, sim.heal_all() is called globally before applying the split)
+    int64_t param = 0;
 
     std::string describe() const;
 };

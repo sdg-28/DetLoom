@@ -15,6 +15,7 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -166,7 +167,8 @@ private:
     };
 
     detloom::Sim& sim_;
-    std::map<nuraft::raft_server*, ServerSlot> slots_;
+    // Pure lookup table (never iterated), avoiding pointer-order dependence.
+    std::unordered_map<nuraft::raft_server*, ServerSlot> slots_;
 };
 
 // Bridges NuRaft's delayed_task_scheduler to DetLoom's virtual clock & seeded Rng.
@@ -188,11 +190,13 @@ public:
     void attach_server(SimRaftServer* srv) { server_ = srv; }
     void detach_server() {
         server_ = nullptr;
-        for (const auto& [task_ptr, ev_id] : active_events_) {
-            (void)task_ptr;
+        // Iterate deterministic integer sequence order rather than heap pointer addresses.
+        for (const auto& [seq, ev_id] : active_events_by_seq_) {
+            (void)seq;
             scheduler_.cancel_event(ev_id);
         }
-        active_events_.clear();
+        active_events_by_seq_.clear();
+        task_to_seq_.clear();
     }
 
     void mark_valid_hb_received() {
@@ -219,11 +223,16 @@ public:
         }
 
         nuraft::delayed_task* raw = task.get();
+        const uint64_t seq = next_seq_++;
         auto alive = host_alive_;
         const detloom::EventId ev_id = scheduler_.schedule_host_after(
             host_name_, detloom::Duration::milliseconds(delay_ms),
-            [this, task, raw, alive]() {
-                active_events_.erase(raw);
+            [this, task, raw, seq, alive]() {
+                active_events_by_seq_.erase(seq);
+                auto tit = task_to_seq_.find(raw);
+                if (tit != task_to_seq_.end() && tit->second == seq) {
+                    task_to_seq_.erase(tit);
+                }
                 auto alive_lock = alive.lock();
                 if (!alive_lock || !(*alive_lock) || !server_) return;
                 if (task->get_type() == nuraft::timer_task_type::election_timer) {
@@ -231,15 +240,21 @@ public:
                 }
                 task->execute();
             });
-        active_events_[raw] = ev_id;
+        task_to_seq_[raw] = seq;
+        active_events_by_seq_[seq] = ev_id;
     }
 
 private:
     void cancel_existing(nuraft::delayed_task* raw) {
-        auto it = active_events_.find(raw);
-        if (it != active_events_.end()) {
-            scheduler_.cancel_event(it->second);
-            active_events_.erase(it);
+        auto tit = task_to_seq_.find(raw);
+        if (tit != task_to_seq_.end()) {
+            const uint64_t seq = tit->second;
+            task_to_seq_.erase(tit);
+            auto eit = active_events_by_seq_.find(seq);
+            if (eit != active_events_by_seq_.end()) {
+                scheduler_.cancel_event(eit->second);
+                active_events_by_seq_.erase(eit);
+            }
         }
     }
 
@@ -256,14 +271,16 @@ private:
     int32_t election_max_ms_ = 300;
     SimRaftServer* server_ = nullptr;
     detloom::TimePoint last_hb_at_ = detloom::TimePoint::epoch();
-    std::map<nuraft::delayed_task*, detloom::EventId> active_events_;
+    uint64_t next_seq_ = 1;
+    std::map<uint64_t, detloom::EventId> active_events_by_seq_;
+    std::unordered_map<nuraft::delayed_task*, uint64_t> task_to_seq_;
 };
 
 // Crash-consistent NuRaft log_store backed by DetLoom's VirtualDisk.
 class VirtualDiskLogStore : public nuraft::log_store {
 public:
-    VirtualDiskLogStore(detloom::HostDisk disk, bool durable_fsync)
-        : disk_(std::move(disk)), durable_fsync_(durable_fsync) {
+    VirtualDiskLogStore(detloom::HostDisk disk, bool durable_fsync, std::optional<std::string>& error)
+        : error_(error), disk_(std::move(disk)), durable_fsync_(durable_fsync) {
         reload_from_disk();
     }
 
@@ -305,7 +322,7 @@ public:
 
     void end_of_append_batch(nuraft::ulong /*start*/, nuraft::ulong /*cnt*/) override {
         if (durable_fsync_) {
-            (void)disk_.fsync_sync(kLogFile);
+            if (!disk_.fsync_sync(kLogFile).ok()) { error_ = "fsync_sync failed"; return; }
         }
     }
 
@@ -382,7 +399,7 @@ public:
 
     bool flush() override {
         if (durable_fsync_) {
-            (void)disk_.fsync_sync(kLogFile);
+            if (!disk_.fsync_sync(kLogFile).ok()) { error_ = "fsync_sync failed"; return false; }
         }
         return true;
     }
@@ -428,12 +445,13 @@ private:
         // Atomic write via temp + rename when durable_fsync is enabled; direct overwrite when disabled.
         if (do_fsync) {
             const std::string tmp = "raft_log.tmp";
-            (void)disk_.write_file_sync(tmp, blob);
-            (void)disk_.fsync_sync(tmp);
-            (void)disk_.rename_file_sync(tmp, kLogFile);
-            (void)disk_.fsync_sync(kLogFile);
+            if (!disk_.write_file_sync(tmp, blob).ok()) { error_ = "write_file_sync failed"; return; }
+            if (!disk_.fsync_sync(tmp).ok()) { error_ = "fsync_sync failed"; return; }
+            if (!disk_.rename_file_sync(tmp, kLogFile).ok()) { error_ = "rename_file_sync failed"; return; }
+            if (!disk_.fsync_sync(kLogFile).ok()) { error_ = "fsync_sync failed"; return; }
+            if (!disk_.fsync_sync(tmp).ok()) { error_ = "fsync_sync failed"; return; } // Flush rename unlink tombstone so .tmp does not resurrect on crash.
         } else {
-            (void)disk_.write_file_sync(kLogFile, blob);
+            if (!disk_.write_file_sync(kLogFile, blob).ok()) { error_ = "write_file_sync failed"; return; }
         }
     }
 
@@ -474,6 +492,7 @@ private:
         logs_ = std::move(loaded);
     }
 
+    std::optional<std::string>& error_;
     detloom::HostDisk disk_;
     bool durable_fsync_ = true;
     nuraft::ulong start_idx_ = 1;
@@ -488,11 +507,11 @@ public:
     VirtualDiskStateMgr(int32_t srv_id,
                         const std::vector<std::pair<int32_t, std::string>>& cluster_members,
                         detloom::HostDisk disk,
-                        bool durable_fsync)
-        : my_id_(srv_id),
+                        bool durable_fsync, std::optional<std::string>& error)
+        : my_id_(srv_id), error_(error),
           disk_(std::move(disk)),
           durable_fsync_(durable_fsync),
-          log_store_(nuraft::cs_new<VirtualDiskLogStore>(disk_, durable_fsync)) {
+          log_store_(nuraft::cs_new<VirtualDiskLogStore>(disk_, durable_fsync, error)) {
         default_config_ = nuraft::cs_new<nuraft::cluster_config>();
         for (const auto& [id, ep] : cluster_members) {
             default_config_->get_servers().push_back(
@@ -554,6 +573,7 @@ public:
     void system_exit(const int /*exit_code*/) override {
         // Record abnormal exit inside simulation instead of aborting the process.
         aborted_ = true;
+        error_ = "NuRaft requested system_exit";
     }
 
     bool aborted() const noexcept { return aborted_; }
@@ -565,16 +585,18 @@ private:
     void write_file(const std::string& path, const std::string& bytes) {
         if (durable_fsync_) {
             const std::string tmp = path + ".tmp";
-            (void)disk_.write_file_sync(tmp, bytes);
-            (void)disk_.fsync_sync(tmp);
-            (void)disk_.rename_file_sync(tmp, path);
-            (void)disk_.fsync_sync(path);
+            if (!disk_.write_file_sync(tmp, bytes).ok()) { error_ = "write_file_sync failed"; return; }
+            if (!disk_.fsync_sync(tmp).ok()) { error_ = "fsync_sync failed"; return; }
+            if (!disk_.rename_file_sync(tmp, path).ok()) { error_ = "rename_file_sync failed"; return; }
+            if (!disk_.fsync_sync(path).ok()) { error_ = "fsync_sync failed"; return; }
+            if (!disk_.fsync_sync(tmp).ok()) { error_ = "fsync_sync failed"; return; } // Flush rename unlink tombstone so .tmp does not resurrect on crash.
         } else {
-            (void)disk_.write_file_sync(path, bytes);
+            if (!disk_.write_file_sync(path, bytes).ok()) { error_ = "write_file_sync failed"; return; }
         }
     }
 
     int32_t my_id_ = 0;
+    std::optional<std::string>& error_;
     detloom::HostDisk disk_;
     bool durable_fsync_ = true;
     bool aborted_ = false;
@@ -621,6 +643,7 @@ struct ClusterEnv {
     // Maps term -> node_id of first leader elected in that term.
     std::map<uint64_t, int32_t> leader_per_term;
 
+    std::optional<std::string> adapter_error;
     std::optional<std::string> safety_violation;
     std::optional<std::string> election_violation;
     uint64_t total_commits = 0;
@@ -898,7 +921,7 @@ inline detloom::Task run_nuraft_node(detloom::HostContext& ctx,
     auto sock = ctx.bind_udp(kRaftPort);
     auto logger = nuraft::cs_new<NullLogger>(cfg.verbose, ctx.name());
     auto state_mgr = nuraft::cs_new<VirtualDiskStateMgr>(
-        node_id, members, ctx.disk(), cfg.durable_fsync);
+        node_id, members, ctx.disk(), cfg.durable_fsync, env->adapter_error);
     auto log_store = state_mgr->load_log_store();
 
     auto timer = nuraft::cs_new<DetLoomTimerScheduler>(
@@ -965,6 +988,7 @@ inline detloom::Task run_nuraft_node(detloom::HostContext& ctx,
     struct NodeCleanup {
         std::shared_ptr<ClusterEnv> env;
         int32_t node_id = 0;
+        std::string host_name;
         nuraft::ptr<DetLoomTimerScheduler> timer;
         nuraft::ptr<DetLoomRpcEndpoint> rpc_ep;
         nuraft::ptr<SimRaftServer> server;
@@ -976,12 +1000,23 @@ inline detloom::Task run_nuraft_node(detloom::HostContext& ctx,
                 if (it != env->active_servers.end() && it->second == server) {
                     env->active_servers.erase(it);
                 }
+                // Cancel and release outbound in-flight RPCs belonging to the crashed host.
+                for (auto rit = env->inflight_rpcs.begin(); rit != env->inflight_rpcs.end(); ) {
+                    if (rit->second.src_host == host_name) {
+                        if (rit->second.timeout_ev != 0) {
+                            env->sim.scheduler().cancel_event(rit->second.timeout_ev);
+                        }
+                        rit = env->inflight_rpcs.erase(rit);
+                    } else {
+                        ++rit;
+                    }
+                }
             }
             if (server) {
                 server->shutdown();
             }
         }
-    } cleanup{env, node_id, timer, rpc_ep, server};
+    } cleanup{env, node_id, ctx.name(), timer, rpc_ep, server};
 
     // Main deterministic RPC receive loop driven by DetLoom's simulated network.
     while (ctx.is_alive()) {

@@ -148,13 +148,17 @@ static void test_partition_group_atomic_cut_and_describe() {
     Sim sim(505);
     FaultSchedule sched;
     sched.events.push_back(FaultEvent{
-        TimePoint::epoch() + 10_ms, FaultAction::PartitionGroup, "n1,n2", "n3,n4,n5", 0
+        TimePoint::epoch() + 10_ms, FaultAction::PartitionGroup, " n1 , n2 ", "n3, n4, n5", 0
     });
     sched.events.push_back(FaultEvent{
         TimePoint::epoch() + 20_ms, FaultAction::PartitionGroup, "n1", "n2,n3,n4,n5", 1
     });
-    CHECK(sched.events[0].describe().find("partition_group {n1,n2} | {n3,n4,n5}") != std::string::npos);
+    sched.events.push_back(FaultEvent{
+        TimePoint::epoch() + 30_ms, FaultAction::PartitionGroup, "n2", "n4", 2
+    });
+    CHECK(sched.events[0].describe().find("partition_group { n1 , n2 } | {n3, n4, n5}") != std::string::npos);
     CHECK(sched.events[1].describe().find("partition_group {n1} -/-> {n2,n3,n4,n5}") != std::string::npos);
+    CHECK(sched.events[2].describe().find("partition_group {n2} | {n4} (keep_existing)") != std::string::npos);
 
     sched.apply(sim);
     sim.run_for(15_ms);
@@ -167,6 +171,11 @@ static void test_partition_group_atomic_cut_and_describe() {
     CHECK(!sim.network().is_partitioned("n2", "n3"));
     CHECK(sim.network().is_partitioned("n1", "n2"));
     CHECK(!sim.network().is_partitioned("n2", "n1"));
+
+    sim.run_for(10_ms); // At 35ms, keep_existing preserved n1 -/-> n2 while adding n2 <-> n4.
+    CHECK(sim.network().is_partitioned("n1", "n2"));
+    CHECK(sim.network().is_partitioned("n2", "n4"));
+    CHECK(sim.network().is_partitioned("n4", "n2"));
 
     // Verify ChaosConfig::group_partition_weight generates PartitionGroup events.
     Rng rng(77);

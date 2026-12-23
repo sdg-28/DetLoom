@@ -18,16 +18,21 @@ std::string extract_invariant_name(const std::string& reason) {
 
 std::vector<std::string> split_csv(const std::string& s) {
     std::vector<std::string> out;
+    auto push_trimmed = [&](size_t b, size_t e) {
+        while (b < e && (s[b] == ' ' || s[b] == '\t' || s[b] == '\r' || s[b] == '\n')) ++b;
+        while (e > b && (s[e - 1] == ' ' || s[e - 1] == '\t' || s[e - 1] == '\r' || s[e - 1] == '\n')) --e;
+        if (e > b) {
+            out.push_back(s.substr(b, e - b));
+        }
+    };
     size_t start = 0;
     while (start < s.size()) {
         const size_t comma = s.find(',', start);
         if (comma == std::string::npos) {
-            out.push_back(s.substr(start));
+            push_trimmed(start, s.size());
             break;
         }
-        if (comma > start) {
-            out.push_back(s.substr(start, comma - start));
-        }
+        push_trimmed(start, comma);
         start = comma + 1;
     }
     return out;
@@ -51,7 +56,11 @@ std::string FaultEvent::describe() const {
         << "ms " << to_string(action);
     if (action == FaultAction::PartitionGroup) {
         const bool oneway = (param & 1) != 0;
+        const bool keep_existing = (param & 2) != 0;
         oss << " {" << target_a << "}" << (oneway ? " -/-> " : " | ") << "{" << target_b << "}";
+        if (keep_existing) {
+            oss << " (keep_existing)";
+        }
         return oss.str();
     }
     if (!target_a.empty()) oss << " " << target_a;

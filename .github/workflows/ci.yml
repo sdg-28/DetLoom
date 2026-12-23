@@ -125,19 +125,35 @@ jobs:
           fi
 
   nuraft-showcase:
-    name: Real-World Showcase (Unmodified eBay/NuRaft)
-    runs-on: ubuntu-latest
+    name: NuRaft Showcase (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Ubuntu GCC Release
+            os: ubuntu-latest
+            build_type: Release
+            sanitizers: "OFF"
+          - name: Ubuntu GCC ASan+UBSan
+            os: ubuntu-latest
+            build_type: RelWithDebInfo
+            sanitizers: "ON"
+          - name: Windows MSVC Release
+            os: windows-latest
+            build_type: Release
+            sanitizers: "OFF"
     steps:
       - uses: actions/checkout@v4
 
       - name: Configure & Build Unmodified eBay/NuRaft Showcase
         shell: bash
+        env:
+          MSYS_NO_PATHCONV: 1
         run: |
-          cmake -S . -B build-nuraft -DCMAKE_BUILD_TYPE=Release -DDETLOOM_WERROR=ON -DDETLOOM_BUILD_NURAFT_SHOWCASE=ON
-          cmake --build build-nuraft --target nuraft_dst_showcase --parallel
+          cmake -S . -B build-nuraft -DCMAKE_BUILD_TYPE=${{ matrix.build_type }} -DDETLOOM_WERROR=ON -DDETLOOM_SANITIZERS=${{ matrix.sanitizers }} -DDETLOOM_BUILD_NURAFT_SHOWCASE=ON
+          cmake --build build-nuraft --config ${{ matrix.build_type }} --target nuraft_dst_showcase --parallel
 
-      - name: Reproduce Real eBay/NuRaft Raft §5.4.2 Safety Violation Deterministically
+      - name: Check the NuRaft adapter and CLI verdicts
         shell: bash
-        run: |
-          ./build-nuraft/showcase/nuraft/nuraft_dst_showcase --mode chaos --seeds 25 --threads 2 --no-shrink --expect-bug
-          ./build-nuraft/showcase/nuraft/nuraft_dst_showcase --mode missing-fsync --seeds 20 --threads 2 --no-shrink --expect-bug
+        run: ctest --test-dir build-nuraft -C ${{ matrix.build_type }} -R '^detloom_nuraft_' --no-tests=error --timeout 120 --output-on-failure
