@@ -205,10 +205,33 @@ static void test_virtual_disk_pwrite_torn_write_preserves_untouched_tail() {
 }
 
 
+static void test_virtual_disk_sync_api_crash_and_rename() {
+    Sim sim(404);
+    sim.register_host("store", [](HostContext& ctx) -> Task {
+        auto d = ctx.disk();
+        CHECK(d.write_file_sync("wal.tmp", "committed_v1").ok());
+        CHECK(d.fsync_sync("wal.tmp").ok());
+        CHECK(d.rename_file_sync("wal.tmp", "wal.bin").ok());
+        CHECK(d.fsync_sync("wal.bin").ok());
+        // Unflushed overwrite must roll back on crash.
+        CHECK(d.write_file_sync("wal.bin", "dirty_unflushed_v2").ok());
+        auto cur = d.read_file_sync("wal.bin");
+        CHECK(cur.has_value() && *cur == "dirty_unflushed_v2");
+        co_await ctx.sleep(50_ms);
+    });
+
+    sim.run_for(10_ms);
+    sim.crash("store");
+    auto durable = sim.host_disk("store")->read_durable_sync("wal.bin");
+    CHECK(durable.has_value() && *durable == "committed_v1");
+    std::cout << "[PASS] test_virtual_disk_sync_api_crash_and_rename\n";
+}
+
 int main() {
     test_virtual_disk_fsync_rollback_and_torn_write();
     test_virtual_disk_torn_write_strict_lower_bound_and_self_rename();
     test_virtual_disk_pwrite_torn_write_preserves_untouched_tail();
-    std::cout << "tests/test_disk.cpp: " << 3 << " tests passed.\n";
+    test_virtual_disk_sync_api_crash_and_rename();
+    std::cout << "tests/test_disk.cpp: " << 4 << " tests passed.\n";
     return 0;
 }

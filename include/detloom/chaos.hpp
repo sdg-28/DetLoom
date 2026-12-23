@@ -22,7 +22,8 @@ enum class FaultAction : uint8_t {
     HealAll,
     ClockJump,
     SetClockDrift,
-    PauseHost
+    PauseHost,
+    PartitionGroup
 };
 
 inline constexpr std::string_view to_string(FaultAction a) {
@@ -36,6 +37,7 @@ inline constexpr std::string_view to_string(FaultAction a) {
         case FaultAction::ClockJump:       return "clock_jump";
         case FaultAction::SetClockDrift:   return "set_clock_drift";
         case FaultAction::PauseHost:       return "pause_host";
+        case FaultAction::PartitionGroup:  return "partition_group";
     }
     return "unknown";
 }
@@ -70,6 +72,7 @@ struct ChaosConfig {
     double heal_weight = 0.20;
     double clock_jump_weight = 0.18;
     double pause_weight = 0.0; // Opt-in gray-failure GC/SIGSTOP pause injection
+    double group_partition_weight = 0.0; // Opt-in Jepsen-style atomic quorum/group partition splits
     Duration min_restart_delay = Duration::milliseconds(80);
     Duration max_restart_delay = Duration::milliseconds(500);
     Duration min_pause_duration = Duration::milliseconds(80);

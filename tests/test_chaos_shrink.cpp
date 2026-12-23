@@ -144,9 +144,52 @@ static void test_ddmin_fault_schedule_shrinker() {
 
 
 
+static void test_partition_group_atomic_cut_and_describe() {
+    Sim sim(505);
+    FaultSchedule sched;
+    sched.events.push_back(FaultEvent{
+        TimePoint::epoch() + 10_ms, FaultAction::PartitionGroup, "n1,n2", "n3,n4,n5", 0
+    });
+    sched.events.push_back(FaultEvent{
+        TimePoint::epoch() + 20_ms, FaultAction::PartitionGroup, "n1", "n2,n3,n4,n5", 1
+    });
+    CHECK(sched.events[0].describe().find("partition_group {n1,n2} | {n3,n4,n5}") != std::string::npos);
+    CHECK(sched.events[1].describe().find("partition_group {n1} -/-> {n2,n3,n4,n5}") != std::string::npos);
+
+    sched.apply(sim);
+    sim.run_for(15_ms);
+    CHECK(sim.network().is_partitioned("n1", "n3"));
+    CHECK(sim.network().is_partitioned("n3", "n1"));
+    CHECK(!sim.network().is_partitioned("n1", "n2"));
+    CHECK(!sim.network().is_partitioned("n3", "n5"));
+
+    sim.run_for(10_ms); // At 25ms, atomic shift healed n2<->n3 and installed one-way n1 -/-> rest.
+    CHECK(!sim.network().is_partitioned("n2", "n3"));
+    CHECK(sim.network().is_partitioned("n1", "n2"));
+    CHECK(!sim.network().is_partitioned("n2", "n1"));
+
+    // Verify ChaosConfig::group_partition_weight generates PartitionGroup events.
+    Rng rng(77);
+    ChaosConfig cfg;
+    cfg.num_events = 10;
+    cfg.crash_weight = 0.0;
+    cfg.partition_weight = 0.0;
+    cfg.heal_weight = 0.0;
+    cfg.clock_jump_weight = 0.0;
+    cfg.group_partition_weight = 1.0;
+    FaultSchedule gen = generate_fault_schedule(rng, {"n1", "n2", "n3", "n4", "n5"}, cfg);
+    CHECK(gen.size() == 10);
+    for (const auto& ev : gen.events) {
+        CHECK(ev.action == FaultAction::PartitionGroup);
+        CHECK(!ev.target_a.empty() && !ev.target_b.empty());
+    }
+    std::cout << "[PASS] test_partition_group_atomic_cut_and_describe\n";
+}
+
 int main() {
     test_scheduler_boundary_and_clock_drift();
     test_ddmin_fault_schedule_shrinker();
-    std::cout << "tests/test_chaos_shrink.cpp: " << 2 << " tests passed.\n";
+    test_partition_group_atomic_cut_and_describe();
+    std::cout << "tests/test_chaos_shrink.cpp: " << 3 << " tests passed.\n";
     return 0;
 }

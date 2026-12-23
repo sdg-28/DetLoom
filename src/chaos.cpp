@@ -16,6 +16,32 @@ std::string extract_invariant_name(const std::string& reason) {
     return (pos == std::string::npos) ? reason : reason.substr(0, pos);
 }
 
+std::vector<std::string> split_csv(const std::string& s) {
+    std::vector<std::string> out;
+    size_t start = 0;
+    while (start < s.size()) {
+        const size_t comma = s.find(',', start);
+        if (comma == std::string::npos) {
+            out.push_back(s.substr(start));
+            break;
+        }
+        if (comma > start) {
+            out.push_back(s.substr(start, comma - start));
+        }
+        start = comma + 1;
+    }
+    return out;
+}
+
+std::string join_csv(const std::vector<std::string>& items, size_t begin, size_t end) {
+    std::string out;
+    for (size_t i = begin; i < end; ++i) {
+        if (i > begin) out.push_back(',');
+        out.append(items[i]);
+    }
+    return out;
+}
+
 } // namespace
 
 std::string FaultEvent::describe() const {
@@ -23,6 +49,11 @@ std::string FaultEvent::describe() const {
     oss.imbue(std::locale::classic());
     oss << std::fixed << std::setprecision(2) << (static_cast<double>(at.ns) / 1'000'000.0)
         << "ms " << to_string(action);
+    if (action == FaultAction::PartitionGroup) {
+        const bool oneway = (param & 1) != 0;
+        oss << " {" << target_a << "}" << (oneway ? " -/-> " : " | ") << "{" << target_b << "}";
+        return oss.str();
+    }
     if (!target_a.empty()) oss << " " << target_a;
     if (!target_b.empty()) oss << " -> " << target_b;
     if (action == FaultAction::ClockJump || action == FaultAction::PauseHost) {
@@ -73,6 +104,26 @@ void FaultSchedule::apply(Sim& sim) const {
                 case FaultAction::PauseHost:
                     sim.pause_host(ev.target_a, Duration{ev.param});
                     break;
+                case FaultAction::PartitionGroup: {
+                    const bool oneway = (ev.param & 1) != 0;
+                    const bool keep_existing = (ev.param & 2) != 0;
+                    if (!keep_existing) {
+                        sim.heal_all();
+                    }
+                    const auto group_a = split_csv(ev.target_a);
+                    const auto group_b = split_csv(ev.target_b);
+                    for (const auto& a : group_a) {
+                        for (const auto& b : group_b) {
+                            if (a == b) continue;
+                            if (oneway) {
+                                sim.partition_oneway(a, b);
+                            } else {
+                                sim.partition(a, b);
+                            }
+                        }
+                    }
+                    break;
+                }
             }
         });
     }
@@ -95,7 +146,9 @@ FaultSchedule generate_fault_schedule(Rng& rng, const std::vector<std::string>& 
 
     const double eff_part_w = (hosts.size() >= 2) ? cfg.partition_weight : 0.0;
     const double eff_heal_w = (hosts.size() >= 2) ? cfg.heal_weight : 0.0;
-    const double total_w = cfg.crash_weight + eff_part_w + eff_heal_w + cfg.clock_jump_weight + cfg.pause_weight;
+    const double eff_group_w = (hosts.size() >= 2) ? cfg.group_partition_weight : 0.0;
+    const double total_w = cfg.crash_weight + eff_part_w + eff_heal_w +
+                           cfg.clock_jump_weight + cfg.pause_weight + eff_group_w;
     if (total_w <= 0.0) return sched;
 
     const int64_t t_min = cfg.start_after.ns;
@@ -138,10 +191,26 @@ FaultSchedule generate_fault_schedule(Rng& rng, const std::vector<std::string>& 
             const std::string& h = hosts[static_cast<size_t>(rng.range_u64(0, hosts.size() - 1))];
             const int64_t jump_ns = rng.range_i64(-cfg.max_clock_jump.ns, cfg.max_clock_jump.ns);
             sched.events.push_back(FaultEvent{at, FaultAction::ClockJump, h, {}, jump_ns});
-        } else {
+        } else if (r < cfg.crash_weight + eff_part_w + eff_heal_w + cfg.clock_jump_weight + cfg.pause_weight) {
             const std::string& h = hosts[static_cast<size_t>(rng.range_u64(0, hosts.size() - 1))];
             const Duration dur = rng.duration_range(cfg.min_pause_duration, cfg.max_pause_duration);
             sched.events.push_back(FaultEvent{at, FaultAction::PauseHost, h, {}, dur.ns});
+        } else {
+            std::vector<std::string> shuffled = hosts;
+            for (size_t k = shuffled.size(); k > 1; --k) {
+                const size_t j = static_cast<size_t>(rng.range_u64(0, k - 1));
+                std::swap(shuffled[k - 1], shuffled[j]);
+            }
+            const size_t cut = static_cast<size_t>(
+                rng.range_u64(1, std::max<size_t>(1, shuffled.size() / 2)));
+            const int64_t flags = rng.chance(cfg.oneway_partition_ratio) ? 1 : 0;
+            sched.events.push_back(FaultEvent{
+                at,
+                FaultAction::PartitionGroup,
+                join_csv(shuffled, 0, cut),
+                join_csv(shuffled, cut, shuffled.size()),
+                flags
+            });
         }
     }
 

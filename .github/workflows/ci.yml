@@ -123,3 +123,21 @@ jobs:
             echo "Consumer executable missing" >&2
             exit 1
           fi
+
+  nuraft-showcase:
+    name: Real-World Showcase (Unmodified eBay/NuRaft)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure & Build Unmodified eBay/NuRaft Showcase
+        shell: bash
+        run: |
+          cmake -S . -B build-nuraft -DCMAKE_BUILD_TYPE=Release -DDETLOOM_WERROR=ON -DDETLOOM_BUILD_NURAFT_SHOWCASE=ON
+          cmake --build build-nuraft --target nuraft_dst_showcase --parallel
+
+      - name: Reproduce Real eBay/NuRaft Raft §5.4.2 Safety Violation Deterministically
+        shell: bash
+        run: |
+          ./build-nuraft/showcase/nuraft/nuraft_dst_showcase --mode chaos --seeds 25 --threads 2 --no-shrink --expect-bug
+          ./build-nuraft/showcase/nuraft/nuraft_dst_showcase --mode missing-fsync --seeds 20 --threads 2 --no-shrink --expect-bug

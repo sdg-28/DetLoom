@@ -119,6 +119,19 @@ public:
     IoDelayAwaiter rename_file(std::weak_ptr<bool> host_alive, const std::string& old_path,
                                const std::string& new_path);
 
+    // Synchronous I/O operations for bridging non-coroutine C++ storage/consensus libraries
+    // (e.g. NuRaft log_store, LevelDB Env, RocksDB FileSystem, SQLite VFS) onto VirtualDisk.
+    DiskResult write_file_sync(const std::string& path, std::string data);
+    DiskResult append_sync(const std::string& path, std::string data);
+    DiskResult pwrite_sync(const std::string& path, size_t offset, std::string data);
+    std::optional<std::string> pread_sync(const std::string& path, size_t offset, size_t length);
+    DiskResult ftruncate_sync(const std::string& path, size_t new_size);
+    std::optional<std::string> read_file_sync(const std::string& path);
+    DiskResult fsync_sync(const std::string& path);
+    DiskResult fsync_all_sync();
+    DiskResult remove_file_sync(const std::string& path);
+    DiskResult rename_file_sync(const std::string& old_path, const std::string& new_path);
+
     // Synchronous inspection (for test assertions & invariants).
     bool exists(const std::string& path) const;
     std::vector<std::string> list_files() const;
@@ -205,6 +218,38 @@ public:
     VirtualDisk::IoDelayAwaiter rename_file(const std::string& old_path,
                                             const std::string& new_path) {
         return disk_->rename_file(host_alive_, old_path, new_path);
+    }
+
+    // Synchronous I/O variants for callback/virtual-interface C++ adapters.
+    DiskResult write_file_sync(const std::string& path, std::string data) {
+        return disk_->write_file_sync(path, std::move(data));
+    }
+    DiskResult append_sync(const std::string& path, std::string data) {
+        return disk_->append_sync(path, std::move(data));
+    }
+    DiskResult pwrite_sync(const std::string& path, size_t offset, std::string data) {
+        return disk_->pwrite_sync(path, offset, std::move(data));
+    }
+    std::optional<std::string> pread_sync(const std::string& path, size_t offset, size_t length) {
+        return disk_->pread_sync(path, offset, length);
+    }
+    DiskResult ftruncate_sync(const std::string& path, size_t new_size) {
+        return disk_->ftruncate_sync(path, new_size);
+    }
+    std::optional<std::string> read_file_sync(const std::string& path) {
+        return disk_->read_file_sync(path);
+    }
+    DiskResult fsync_sync(const std::string& path) {
+        return disk_->fsync_sync(path);
+    }
+    DiskResult fsync_all_sync() {
+        return disk_->fsync_all_sync();
+    }
+    DiskResult remove_file_sync(const std::string& path) {
+        return disk_->remove_file_sync(path);
+    }
+    DiskResult rename_file_sync(const std::string& old_path, const std::string& new_path) {
+        return disk_->rename_file_sync(old_path, new_path);
     }
 
     bool exists(const std::string& path) const { return disk_->exists(path); }
