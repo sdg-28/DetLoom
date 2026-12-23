@@ -4,6 +4,7 @@ function(check_cli expected pattern)
     if(NOT "${code}" STREQUAL "${expected}" OR NOT "${out}${err}" MATCHES "${pattern}")
         message(FATAL_ERROR "Unexpected result for ${ARGN} (exit ${code})\n${out}\n${err}")
     endif()
+    set(output "${out}" PARENT_SCOPE)
 endfunction()
 
 check_cli(2 "Invalid" --mode typo)
@@ -20,3 +21,38 @@ check_cli(1 "INCONCLUSIVE" --seeds 1 --duration-ms 1)
 check_cli(1 "INCONCLUSIVE" --seeds 1 --duration-ms 1 --expect-bug)
 check_cli(2 "Failed to write" --mode replay --duration-ms 1 --trace-out "${CMAKE_CURRENT_BINARY_DIR}")
 check_cli(0 "INJECTED DURABILITY FAULT" --mode missing-fsync --seeds 20 --no-shrink --expect-bug)
+
+function(check_replay mode seed time fp)
+    check_cli(0 "REPLAY MATCH" --mode ${mode} --seed ${seed} --seeds 1 --no-shrink --expect-bug)
+    foreach(field IN ITEMS "Failing seed : ${seed}\n" "Failed at    : ${time} ms" "Fingerprint  : ${fp}\n")
+        string(FIND "${output}" "${field}" position)
+        if(position EQUAL -1)
+            message(FATAL_ERROR "Missing ${field} in ${output}")
+        endif()
+    endforeach()
+endfunction()
+
+check_replay(chaos 10 7743.38 0x2c1cd5137c909e7d)
+check_replay(missing-fsync 4 6101.55 0xa671b8e8f63e15e5)
+
+set(trace "${CMAKE_CURRENT_BINARY_DIR}/short-replay.jsonl")
+file(REMOVE "${trace}")
+check_cli(0 "REPLAY MATCH" --mode replay --duration-ms 500 --trace-out "${trace}")
+file(STRINGS "${trace}" heals REGEX "heal_all")
+if(NOT heals)
+    message(FATAL_ERROR "Short replay did not heal")
+endif()
+
+file(REMOVE "${trace}")
+check_cli(0 "Reduced faults: 41 -> 1 events" --mode missing-fsync --seed 7 --seeds 1
+    --duration-ms 2000 --expect-bug --trace-out "${trace}")
+file(STRINGS "${trace}" events)
+list(GET events 0 first)
+list(GET events -1 last)
+if(NOT first MATCHES [["detail":"seed=7"]] OR
+   NOT last MATCHES [["kind":"invariant_fail"]] OR
+   NOT last MATCHES [["actor":"RaftStateMachineSafety"]] OR
+   NOT last MATCHES [["time_ns":902541369,]])
+    message(FATAL_ERROR "Unexpected minimized trace ending: ${last}")
+endif()
+file(REMOVE "${trace}")

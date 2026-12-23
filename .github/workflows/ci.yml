@@ -152,7 +152,7 @@ jobs:
           MSYS_NO_PATHCONV: 1
         run: |
           cmake -S . -B build-nuraft -DCMAKE_BUILD_TYPE=${{ matrix.build_type }} -DDETLOOM_WERROR=ON -DDETLOOM_SANITIZERS=${{ matrix.sanitizers }} -DDETLOOM_BUILD_NURAFT_SHOWCASE=ON
-          cmake --build build-nuraft --config ${{ matrix.build_type }} --target nuraft_dst_showcase --parallel
+          cmake --build build-nuraft --config ${{ matrix.build_type }} --target nuraft_dst_showcase nuraft_storage_test --parallel
 
       - name: Check the NuRaft adapter and CLI verdicts
         shell: bash

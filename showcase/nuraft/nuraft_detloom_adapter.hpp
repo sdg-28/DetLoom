@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <cstring>
 #include <iostream>
+#include <limits>
 #include <map>
 #include <memory>
 #include <optional>
@@ -277,10 +278,103 @@ private:
 };
 
 // Crash-consistent NuRaft log_store backed by DetLoom's VirtualDisk.
-class VirtualDiskLogStore : public nuraft::log_store {
+struct StorageErrors {
+    std::optional<std::string> adapter_error;
+    std::optional<std::string> disk_fault;
+};
+
+class FramedStorage {
+protected:
+    FramedStorage(StorageErrors& errors, detloom::HostDisk disk, bool durable)
+        : errors_(errors), disk_(std::move(disk)), durable_fsync_(durable) {}
+
+    StorageErrors& errors_;
+    detloom::HostDisk disk_;
+    bool durable_fsync_;
+
+    bool check(detloom::DiskResult result, const char* op) {
+        if (result.ok()) return true;
+        if (!disk_.is_host_alive()) return false;
+        if (result.error == detloom::DiskError::IoError || result.error == detloom::DiskError::NoSpace) {
+            if (!errors_.disk_fault)
+                errors_.disk_fault = std::string(op) + (result.error == detloom::DiskError::NoSpace
+                    ? " ENOSPC" : " EIO");
+        } else {
+            errors_.adapter_error = std::string(op) + " failed";
+        }
+        return false;
+    }
+
+    static uint64_t fnv1a_64(std::string_view sv) {
+        uint64_t h = 0xcbf29ce484222325ULL;
+        for (char ch : sv) {
+            h ^= static_cast<unsigned char>(ch);
+            h *= 0x100000001b3ULL;
+        }
+        return h;
+    }
+
+    static void append_u64(std::string& out, uint64_t v) {
+        for (int i = 0; i < 8; ++i) {
+            out.push_back(static_cast<char>((v >> (i * 8)) & 0xFFU));
+        }
+    }
+
+    static bool read_u64(std::string_view in, size_t& pos, uint64_t& v) {
+        if (pos > in.size() || in.size() - pos < 8) return false;
+        v = 0;
+        for (int i = 0; i < 8; ++i) {
+            v |= static_cast<uint64_t>(static_cast<unsigned char>(in[pos + static_cast<size_t>(i)])) << (i * 8);
+        }
+        pos += 8;
+        return true;
+    }
+
+    // Validate explicit [len][fnv1a_64][payload] framing before passing bytes to NuRaft's
+    // deserialize() (whose buffer_serializer::get_cstr() calls unbounded strlen()).
+    std::optional<std::string> read_framed_file(const std::string& path) {
+        auto raw = disk_.read_file_sync(path);
+        if (!raw || raw->size() < 16) return std::nullopt;
+        std::string_view view(*raw);
+        uint64_t len = 0;
+        uint64_t expected_hash = 0;
+        size_t pos = 0;
+        if (!read_u64(view, pos, len) || !read_u64(view, pos, expected_hash)) {
+            return std::nullopt;
+        }
+        if (len != view.size() - 16) {
+            return std::nullopt; // Torn write detected cleanly before deserialization.
+        }
+        std::string_view payload = view.substr(16, static_cast<size_t>(len));
+        if (fnv1a_64(payload) != expected_hash) {
+            return std::nullopt; // Corrupted payload detected cleanly.
+        }
+        return std::string(payload);
+    }
+
+    void write_file(const std::string& path, const std::string& bytes, bool durable) {
+        std::string framed;
+        framed.reserve(16 + bytes.size());
+        append_u64(framed, static_cast<uint64_t>(bytes.size()));
+        append_u64(framed, fnv1a_64(bytes));
+        framed.append(bytes);
+        if (durable) {
+            const std::string tmp = path == "raft_log.bin" ? "raft_log.tmp" : path + ".tmp";
+            if (!check(disk_.write_file_sync(tmp, framed), "write_file_sync")) return;
+            if (!check(disk_.fsync_sync(tmp), "fsync_sync")) return;
+            if (!check(disk_.rename_file_sync(tmp, path), "rename_file_sync")) return;
+            if (!check(disk_.fsync_sync(path), "fsync_sync")) return;
+            if (!check(disk_.fsync_sync(tmp), "fsync_sync")) return; // Flush rename unlink tombstone so .tmp does not resurrect on crash.
+        } else {
+            if (!check(disk_.write_file_sync(path, framed), "write_file_sync")) return;
+        }
+    }
+};
+
+class VirtualDiskLogStore : private FramedStorage, public nuraft::log_store {
 public:
-    VirtualDiskLogStore(detloom::HostDisk disk, bool durable_fsync, std::optional<std::string>& error)
-        : error_(error), disk_(std::move(disk)), durable_fsync_(durable_fsync) {
+    VirtualDiskLogStore(detloom::HostDisk disk, bool durable_fsync, StorageErrors& error)
+        : FramedStorage(error, std::move(disk), durable_fsync) {
         reload_from_disk();
     }
 
@@ -322,7 +416,7 @@ public:
 
     void end_of_append_batch(nuraft::ulong /*start*/, nuraft::ulong /*cnt*/) override {
         if (durable_fsync_) {
-            if (!disk_.fsync_sync(kLogFile).ok()) { error_ = "fsync_sync failed"; return; }
+            if (!check(disk_.fsync_sync(kLogFile), "fsync_sync")) return;
         }
     }
 
@@ -399,7 +493,7 @@ public:
 
     bool flush() override {
         if (durable_fsync_) {
-            if (!disk_.fsync_sync(kLogFile).ok()) { error_ = "fsync_sync failed"; return false; }
+            if (!check(disk_.fsync_sync(kLogFile), "fsync_sync")) return false;
         }
         return true;
     }
@@ -417,22 +511,6 @@ private:
             src->get_term(), buf, src->get_val_type(), 0);
     }
 
-    static void append_u64(std::string& out, uint64_t v) {
-        for (int i = 0; i < 8; ++i) {
-            out.push_back(static_cast<char>((v >> (i * 8)) & 0xFFU));
-        }
-    }
-
-    static bool read_u64(std::string_view in, size_t& pos, uint64_t& v) {
-        if (pos + 8 > in.size()) return false;
-        v = 0;
-        for (int i = 0; i < 8; ++i) {
-            v |= static_cast<uint64_t>(static_cast<unsigned char>(in[pos + static_cast<size_t>(i)])) << (i * 8);
-        }
-        pos += 8;
-        return true;
-    }
-
     void persist_to_disk(bool do_fsync) {
         std::string blob;
         append_u64(blob, static_cast<uint64_t>(start_idx_));
@@ -442,21 +520,11 @@ private:
             append_u64(blob, static_cast<uint64_t>(ser->size()));
             blob.append(reinterpret_cast<const char*>(ser->data_begin()), ser->size());
         }
-        // Atomic write via temp + rename when durable_fsync is enabled; direct overwrite when disabled.
-        if (do_fsync) {
-            const std::string tmp = "raft_log.tmp";
-            if (!disk_.write_file_sync(tmp, blob).ok()) { error_ = "write_file_sync failed"; return; }
-            if (!disk_.fsync_sync(tmp).ok()) { error_ = "fsync_sync failed"; return; }
-            if (!disk_.rename_file_sync(tmp, kLogFile).ok()) { error_ = "rename_file_sync failed"; return; }
-            if (!disk_.fsync_sync(kLogFile).ok()) { error_ = "fsync_sync failed"; return; }
-            if (!disk_.fsync_sync(tmp).ok()) { error_ = "fsync_sync failed"; return; } // Flush rename unlink tombstone so .tmp does not resurrect on crash.
-        } else {
-            if (!disk_.write_file_sync(kLogFile, blob).ok()) { error_ = "write_file_sync failed"; return; }
-        }
+        write_file(kLogFile, blob, do_fsync);
     }
 
     void reload_from_disk() {
-        auto data = disk_.read_file_sync(kLogFile);
+        auto data = read_framed_file(kLogFile);
         if (!data || data->empty()) {
             start_idx_ = 1;
             logs_.clear();
@@ -472,29 +540,32 @@ private:
             return;
         }
         std::vector<nuraft::ptr<nuraft::log_entry>> loaded;
+        constexpr size_t header = sizeof(nuraft::ulong) + 1; // term and value type
+        if (!s_idx || count > (view.size() - pos) / (8 + header) ||
+            s_idx > std::numeric_limits<nuraft::ulong>::max() - count) return;
         loaded.reserve(static_cast<size_t>(count));
         for (uint64_t i = 0; i < count; ++i) {
             uint64_t sz = 0;
-            if (!read_u64(view, pos, sz) || pos + sz > view.size()) {
-                break; // Truncated / torn tail after crash without fsync
+            if (!read_u64(view, pos, sz) || sz < header || sz >= 0x80000000ULL || sz > view.size() - pos) {
+                return;
             }
             auto buf = nuraft::buffer::alloc(static_cast<size_t>(sz));
             std::memcpy(buf->data_begin(), view.data() + pos, static_cast<size_t>(sz));
             buf->pos(0);
             pos += static_cast<size_t>(sz);
             try {
-                loaded.push_back(nuraft::log_entry::deserialize(*buf));
+                auto entry = nuraft::log_entry::deserialize(*buf);
+                if (!entry) return;
+                loaded.push_back(std::move(entry));
             } catch (...) {
-                break; // Torn / corrupted entry after crash without fsync
+                return;
             }
         }
+        if (pos != view.size()) return;
         start_idx_ = static_cast<nuraft::ulong>(s_idx);
         logs_ = std::move(loaded);
     }
 
-    std::optional<std::string>& error_;
-    detloom::HostDisk disk_;
-    bool durable_fsync_ = true;
     nuraft::ulong start_idx_ = 1;
     std::vector<nuraft::ptr<nuraft::log_entry>> logs_;
     nuraft::ptr<nuraft::log_entry> dummy_entry_ =
@@ -502,15 +573,13 @@ private:
 };
 
 // Crash-consistent NuRaft state_mgr backed by DetLoom's VirtualDisk.
-class VirtualDiskStateMgr : public nuraft::state_mgr {
+class VirtualDiskStateMgr : private FramedStorage, public nuraft::state_mgr {
 public:
     VirtualDiskStateMgr(int32_t srv_id,
                         const std::vector<std::pair<int32_t, std::string>>& cluster_members,
                         detloom::HostDisk disk,
-                        bool durable_fsync, std::optional<std::string>& error)
-        : my_id_(srv_id), error_(error),
-          disk_(std::move(disk)),
-          durable_fsync_(durable_fsync),
+                        bool durable_fsync, StorageErrors& error)
+        : FramedStorage(error, std::move(disk), durable_fsync), my_id_(srv_id),
           log_store_(nuraft::cs_new<VirtualDiskLogStore>(disk_, durable_fsync, error)) {
         default_config_ = nuraft::cs_new<nuraft::cluster_config>();
         for (const auto& [id, ep] : cluster_members) {
@@ -539,13 +608,13 @@ public:
     void save_config(const nuraft::cluster_config& config) override {
         auto ser = config.serialize();
         std::string bytes(reinterpret_cast<const char*>(ser->data_begin()), ser->size());
-        write_file(kConfigFile, bytes);
+        write_file(kConfigFile, bytes, durable_fsync_);
     }
 
     void save_state(const nuraft::srv_state& state) override {
         auto ser = state.serialize();
         std::string bytes(reinterpret_cast<const char*>(ser->data_begin()), ser->size());
-        write_file(kStateFile, bytes);
+        write_file(kStateFile, bytes, durable_fsync_);
     }
 
     nuraft::ptr<nuraft::srv_state> read_state() override {
@@ -573,7 +642,7 @@ public:
     void system_exit(const int /*exit_code*/) override {
         // Record abnormal exit inside simulation instead of aborting the process.
         aborted_ = true;
-        error_ = "NuRaft requested system_exit";
+        errors_.adapter_error = "NuRaft requested system_exit";
     }
 
     bool aborted() const noexcept { return aborted_; }
@@ -582,73 +651,7 @@ private:
     static constexpr const char* kStateFile = "srv_state.bin";
     static constexpr const char* kConfigFile = "cluster_config.bin";
 
-    static uint64_t fnv1a_64(std::string_view sv) {
-        uint64_t h = 0xcbf29ce484222325ULL;
-        for (char ch : sv) {
-            h ^= static_cast<unsigned char>(ch);
-            h *= 0x100000001b3ULL;
-        }
-        return h;
-    }
-
-    static void append_u64(std::string& out, uint64_t v) {
-        for (int i = 0; i < 8; ++i) {
-            out.push_back(static_cast<char>((v >> (i * 8)) & 0xFFU));
-        }
-    }
-
-    static bool read_u64(std::string_view in, size_t offset, uint64_t& v) {
-        if (offset + 8 > in.size()) return false;
-        v = 0;
-        for (int i = 0; i < 8; ++i) {
-            v |= static_cast<uint64_t>(static_cast<unsigned char>(in[offset + static_cast<size_t>(i)])) << (i * 8);
-        }
-        return true;
-    }
-
-    // Validate explicit [len][fnv1a_64][payload] framing before passing bytes to NuRaft's
-    // deserialize() (whose buffer_serializer::get_cstr() calls unbounded strlen()).
-    std::optional<std::string> read_framed_file(const std::string& path) {
-        auto raw = disk_.read_file_sync(path);
-        if (!raw || raw->size() < 16) return std::nullopt;
-        std::string_view view(*raw);
-        uint64_t len = 0;
-        uint64_t expected_hash = 0;
-        if (!read_u64(view, 0, len) || !read_u64(view, 8, expected_hash)) {
-            return std::nullopt;
-        }
-        if (len != view.size() - 16) {
-            return std::nullopt; // Torn write detected cleanly before deserialization.
-        }
-        std::string_view payload = view.substr(16, static_cast<size_t>(len));
-        if (fnv1a_64(payload) != expected_hash) {
-            return std::nullopt; // Corrupted payload detected cleanly.
-        }
-        return std::string(payload);
-    }
-
-    void write_file(const std::string& path, const std::string& bytes) {
-        std::string framed;
-        framed.reserve(16 + bytes.size());
-        append_u64(framed, static_cast<uint64_t>(bytes.size()));
-        append_u64(framed, fnv1a_64(bytes));
-        framed.append(bytes);
-        if (durable_fsync_) {
-            const std::string tmp = path + ".tmp";
-            if (!disk_.write_file_sync(tmp, framed).ok()) { error_ = "write_file_sync failed"; return; }
-            if (!disk_.fsync_sync(tmp).ok()) { error_ = "fsync_sync failed"; return; }
-            if (!disk_.rename_file_sync(tmp, path).ok()) { error_ = "rename_file_sync failed"; return; }
-            if (!disk_.fsync_sync(path).ok()) { error_ = "fsync_sync failed"; return; }
-            if (!disk_.fsync_sync(tmp).ok()) { error_ = "fsync_sync failed"; return; } // Flush rename unlink tombstone so .tmp does not resurrect on crash.
-        } else {
-            if (!disk_.write_file_sync(path, framed).ok()) { error_ = "write_file_sync failed"; return; }
-        }
-    }
-
     int32_t my_id_ = 0;
-    std::optional<std::string>& error_;
-    detloom::HostDisk disk_;
-    bool durable_fsync_ = true;
     bool aborted_ = false;
     nuraft::ptr<nuraft::cluster_config> default_config_;
     nuraft::ptr<VirtualDiskLogStore> log_store_;
@@ -693,7 +696,7 @@ struct ClusterEnv {
     // Maps term -> node_id of first leader elected in that term.
     std::map<uint64_t, int32_t> leader_per_term;
 
-    std::optional<std::string> adapter_error;
+    StorageErrors storage_errors;
     std::optional<std::string> safety_violation;
     std::optional<std::string> election_violation;
     uint64_t total_commits = 0;
@@ -971,7 +974,7 @@ inline detloom::Task run_nuraft_node(detloom::HostContext& ctx,
     auto sock = ctx.bind_udp(kRaftPort);
     auto logger = nuraft::cs_new<NullLogger>(cfg.verbose, ctx.name());
     auto state_mgr = nuraft::cs_new<VirtualDiskStateMgr>(
-        node_id, members, ctx.disk(), cfg.durable_fsync, env->adapter_error);
+        node_id, members, ctx.disk(), cfg.durable_fsync, env->storage_errors);
     auto log_store = state_mgr->load_log_store();
 
     auto timer = nuraft::cs_new<DetLoomTimerScheduler>(

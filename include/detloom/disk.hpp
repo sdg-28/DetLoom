@@ -267,12 +267,12 @@ public:
     std::vector<std::string> list_files() const { return is_host_alive() ? disk_->list_files() : std::vector<std::string>{}; }
     const VirtualDisk::Stats& stats() const noexcept { return disk_->stats(); }
 
-private:
     bool is_host_alive() const noexcept {
         auto alive = host_alive_.lock();
         return alive && *alive;
     }
 
+private:
     VirtualDisk* disk_ = nullptr;
     std::weak_ptr<bool> host_alive_;
 };

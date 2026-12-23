@@ -200,10 +200,11 @@ FaultSchedule build_chaos_schedule(uint64_t seed, int32_t num_nodes,
         hosts.push_back("n" + std::to_string(i));
     }
 
+    if (duration_ms <= 221) return {};
     if (missing_fsync_mode) {
         ChaosConfig chaos;
         chaos.start_after = Duration::milliseconds(220);
-        chaos.horizon = Duration::milliseconds(std::max<int64_t>(1000, duration_ms - 500));
+        chaos.horizon = Duration::milliseconds(duration_ms - std::min<int64_t>(500, (duration_ms - 220) / 2));
         chaos.num_events = 26;
         chaos.crash_weight = 0.70;
         chaos.partition_weight = 0.15;
@@ -228,7 +229,7 @@ FaultSchedule build_chaos_schedule(uint64_t seed, int32_t num_nodes,
 
     FaultSchedule sched;
     int64_t t_ms = 220;
-    const int64_t end_ms = std::max<int64_t>(1200, duration_ms - 700);
+    const int64_t end_ms = duration_ms - std::min<int64_t>(700, (duration_ms - 220) / 2);
 
     while (t_ms < end_ms) {
         const TimePoint at = TimePoint::epoch() + Duration::milliseconds(t_ms);
@@ -260,7 +261,7 @@ FaultSchedule build_chaos_schedule(uint64_t seed, int32_t num_nodes,
             const std::string victim = hosts[static_cast<size_t>(rng.range_u64(0, hosts.size() - 1))];
             const int64_t dur = static_cast<int64_t>(rng.range_u64(120, 280));
             sched.events.push_back(FaultEvent{
-                at, FaultAction::PauseHost, victim, {}, dur * 1'000'000LL
+                at, FaultAction::PauseHost, victim, {}, std::min(dur, duration_ms - t_ms - 1) * 1'000'000LL
             });
             t_ms += static_cast<int64_t>(rng.range_u64(160, 340));
         } else {
@@ -269,7 +270,7 @@ FaultSchedule build_chaos_schedule(uint64_t seed, int32_t num_nodes,
             const int64_t down_ms = static_cast<int64_t>(rng.range_u64(150, 320));
             sched.events.push_back(FaultEvent{at, FaultAction::CrashHost, victim, {}, 0});
             sched.events.push_back(FaultEvent{
-                TimePoint::epoch() + Duration::milliseconds(t_ms + down_ms),
+                TimePoint::epoch() + Duration::milliseconds(std::min(duration_ms - 1, t_ms + down_ms)),
                 FaultAction::RestartHost, victim, {}, 0
             });
             t_ms += static_cast<int64_t>(rng.range_u64(200, 380));
@@ -339,7 +340,7 @@ std::shared_ptr<ClusterEnv> setup_nuraft_scenario(Sim& sim,
     sim.expect_sometimes("nuraft_leader_elected");
     sim.expect_sometimes("nuraft_app_commit");
 
-    sim.add_invariant("AdapterError", [env](const Sim&) { return env->adapter_error; });
+    sim.add_invariant("AdapterError", [env](const Sim&) { return env->storage_errors.adapter_error; });
     sim.add_invariant("RaftElectionSafety", [env](const Sim&) -> std::optional<std::string> {
         return env->election_violation;
     });
@@ -348,7 +349,8 @@ std::shared_ptr<ClusterEnv> setup_nuraft_scenario(Sim& sim,
     });
 
     sim.add_final_invariant("Workload", [env](Sim& run) -> std::optional<std::string> {
-        if (!env->total_commits) run.mark_inconclusive("no application commits");
+        if (env->storage_errors.disk_fault) run.mark_inconclusive(*env->storage_errors.disk_fault);
+        else if (!env->total_commits) run.mark_inconclusive("no application commits");
         return std::nullopt;
     });
     schedule.apply(sim);
@@ -399,7 +401,7 @@ int main(int argc, char** argv) {
             std::cout << "  VIOLATION @ " << std::fixed << std::setprecision(2)
                       << (sim1.now() - TimePoint::epoch()).to_ms() << "ms: " << *sim1.violation() << "\n";
         } else if (sim1.inconclusive_reason()) {
-            std::cout << "  Status: INCONCLUSIVE (no application commits)\n";
+            std::cout << "  Status: INCONCLUSIVE (" << *sim1.inconclusive_reason() << ")\n";
         } else {
             std::cout << "  Status: PASSED (no violation on this seed)\n";
         }

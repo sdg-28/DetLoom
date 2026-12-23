@@ -94,6 +94,12 @@ target_include_directories(nuraft_dst_showcase SYSTEM PRIVATE
 detloom_set_warnings(nuraft_dst_showcase)
 
 if(DETLOOM_BUILD_TESTS)
+    add_executable(nuraft_storage_test storage_test.cpp)
+    target_link_libraries(nuraft_storage_test PRIVATE detloom::detloom nuraft_core)
+    target_include_directories(nuraft_storage_test SYSTEM PRIVATE
+        ${NURAFT_SRC_ROOT}/include ${NURAFT_SRC_ROOT}/include/libnuraft)
+    detloom_set_warnings(nuraft_storage_test)
+    add_test(NAME detloom_nuraft_storage COMMAND nuraft_storage_test)
     add_test(NAME detloom_nuraft_cli COMMAND ${CMAKE_COMMAND}
         -DDEMO=$<TARGET_FILE:nuraft_dst_showcase>
         -P ${CMAKE_CURRENT_SOURCE_DIR}/check_cli.cmake)
