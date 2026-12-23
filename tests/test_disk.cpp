@@ -1,0 +1,214 @@
+#include "detloom/profiles.hpp"
+#include "detloom/rpc.hpp"
+#include "detloom/sim.hpp"
+
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+using namespace detloom;
+using namespace detloom::literals;
+
+#define CHECK(cond)                                                                      \
+    do {                                                                                 \
+        if (!(cond)) {                                                                   \
+            std::cerr << "[FAIL] " << __FILE__ << ":" << __LINE__ << " CHECK(" #cond     \
+                      << ") failed!\n";                                                  \
+            std::exit(1);                                                                \
+        }                                                                                \
+    } while (0)
+
+static void test_virtual_disk_fsync_rollback_and_torn_write() {
+    // Part 1: fsync survives crash; unflushed dirty write rolls back cleanly.
+    {
+        Sim sim(7);
+        int incarnation = 0;
+        std::string recovered_committed;
+        bool dirty_file_present_after_restart = true;
+
+        sim.register_host("db", [&](HostContext& ctx) -> Task {
+            ++incarnation;
+            auto disk = ctx.disk();
+            if (incarnation == 1) {
+                co_await disk.write_file("committed.wal", "tx1=ok\n");
+                co_await disk.fsync("committed.wal");
+                co_await disk.write_file("unflushed.wal", "tx2=dirty\n");
+                co_await ctx.sleep(1_s);
+            } else {
+                auto c = co_await disk.read_file("committed.wal");
+                CHECK(c.has_value());
+                recovered_committed = *c;
+                auto u = co_await disk.read_file("unflushed.wal");
+                dirty_file_present_after_restart = u.has_value();
+            }
+        });
+
+        sim.schedule_after(50_ms, [&]() { sim.crash("db"); });
+        sim.schedule_after(80_ms, [&]() { sim.restart("db"); });
+        sim.run_for(200_ms);
+
+        CHECK(incarnation == 2);
+        CHECK(recovered_committed == "tx1=ok\n");
+        CHECK(!dirty_file_present_after_restart);
+        CHECK(sim.host_disk("db")->stats().rollbacks == 1);
+    }
+
+    // Part 2: torn_write on append() MUST preserve the already-fsynced prefix and prefer sector alignment.
+    {
+        Sim sim(123);
+        DiskFaultConfig dcfg;
+        dcfg.torn_write_rate = 1.0;
+        dcfg.sector_size = 512;
+        sim.set_disk_fault_config(dcfg);
+
+        int incarnation = 0;
+        std::string torn_content;
+        const std::string committed_prefix(600, 'C');
+        const std::string dirty_append(1500, 'D');
+        const std::string full_record = committed_prefix + dirty_append;
+
+        sim.register_host("db", [&](HostContext& ctx) -> Task {
+            ++incarnation;
+            auto disk = ctx.disk();
+            if (incarnation == 1) {
+                co_await disk.write_file("wal.bin", committed_prefix);
+                co_await disk.fsync("wal.bin");
+                co_await disk.append("wal.bin", dirty_append);
+                // Crash before second fsync
+                co_await ctx.sleep(1_s);
+            } else {
+                auto r = co_await disk.read_file("wal.bin");
+                CHECK(r.has_value());
+                torn_content = *r;
+            }
+        });
+
+        sim.schedule_after(30_ms, [&]() { sim.crash("db"); });
+        sim.schedule_after(60_ms, [&]() { sim.restart("db"); });
+        sim.run_for(150_ms);
+
+        CHECK(incarnation == 2);
+        CHECK(torn_content.size() >= committed_prefix.size());
+        CHECK(torn_content.size() < full_record.size());
+        CHECK(torn_content.size() % 512 == 0); // Sector-aligned cut in [600, 2099] -> 1024 or 1536 or 2048
+        CHECK(torn_content.starts_with(committed_prefix));
+        CHECK(full_record.starts_with(torn_content));
+        CHECK(sim.host_disk("db")->stats().torn_writes == 1);
+    }
+
+    // Part 3: read_file executes at completion time (not synchronously at awaiter creation).
+    {
+        Sim sim(88);
+        DiskFaultConfig dcfg;
+        dcfg.min_io_latency = 10_ms;
+        dcfg.max_io_latency = 10_ms;
+        sim.set_disk_fault_config(dcfg);
+
+        std::optional<std::string> observed;
+        sim.register_host("node", [&](HostContext& ctx) -> Task {
+            auto disk = ctx.disk();
+            co_await disk.write_file("k.txt", "v1");
+            // Create read awaiter before a write completes, then await it.
+            // Spawn a concurrent faster writer? Even simpler: verify stats().reads == 0 until awaited.
+            auto awaiter = disk.read_file("k.txt");
+            CHECK(disk.stats().reads == 0);
+            observed = co_await awaiter;
+            CHECK(disk.stats().reads == 1);
+        });
+        sim.run_for(100_ms);
+        CHECK(observed.has_value() && *observed == "v1");
+    }
+
+    std::cout << "[PASS] test_virtual_disk_fsync_rollback_and_torn_write\n";
+}
+
+
+static void test_virtual_disk_torn_write_strict_lower_bound_and_self_rename() {
+    Sim sim(404);
+    DiskFaultConfig dcfg;
+    dcfg.torn_write_rate = 1.0;
+    dcfg.sector_size = 512;
+    sim.set_disk_fault_config(dcfg);
+
+    int inc = 0;
+    size_t recovered_len = 0;
+    std::string self_renamed_val;
+
+    sim.register_host("disk_edge", [&inc, &recovered_len, &self_renamed_val](HostContext& ctx) -> Task {
+        auto d = ctx.disk();
+        ++inc;
+        if (inc == 1) {
+            // Write exact sector-aligned 512-byte prefix and fsync
+            co_await d.write_file("wal.bin", std::string(512, 'A'));
+            co_await d.fsync("wal.bin");
+            // Self-rename must be a safe no-op
+            co_await d.write_file("same.txt", "keep_me");
+            co_await d.rename_file("same.txt", "same.txt");
+            co_await d.fsync("same.txt");
+            // Append 100 dirty bytes (unflushed) and wait for crash
+            co_await d.append("wal.bin", std::string(100, 'B'));
+            co_await ctx.sleep(5_s);
+        } else {
+            auto w = co_await d.read_file("wal.bin");
+            CHECK(w.has_value());
+            recovered_len = w->size();
+            auto s = co_await d.read_file("same.txt");
+            CHECK(s.has_value());
+            self_renamed_val = *s;
+        }
+    });
+
+    sim.scheduler().schedule_after(40_ms, [&]() { sim.crash("disk_edge"); });
+    sim.scheduler().schedule_after(60_ms, [&]() { sim.restart("disk_edge"); });
+    sim.run_for(150_ms);
+
+    // Torn write must strictly persist at least 1 dirty byte (> 512) and < 612
+    CHECK(recovered_len > 512 && recovered_len < 612);
+    CHECK(self_renamed_val == "keep_me");
+    std::cout << "[PASS] test_virtual_disk_torn_write_strict_lower_bound_and_self_rename\n";
+}
+
+
+static void test_virtual_disk_pwrite_torn_write_preserves_untouched_tail() {
+    Sim sim(303);
+    DiskFaultConfig dcfg;
+    dcfg.min_io_latency = 1_ms;
+    dcfg.max_io_latency = 1_ms;
+    dcfg.fsync_min_latency = 1_ms;
+    dcfg.fsync_max_latency = 1_ms;
+    dcfg.torn_write_rate = 1.0;
+    sim.set_disk_fault_config(dcfg);
+
+    sim.register_host("db", [](HostContext& ctx) -> Task {
+        auto d = ctx.disk();
+        auto w = co_await d.write_file("x", "abcdefgh");
+        CHECK(w.ok());
+        auto f = co_await d.fsync("x");
+        CHECK(f.ok());
+        auto pw = co_await d.pwrite("x", 2, "X");
+        CHECK(pw.ok());
+        co_await ctx.sleep(50_ms);
+    });
+
+    sim.run_for(10_ms);
+    sim.crash("db");
+    auto durable = sim.host_disk("db")->read_durable_sync("x");
+    CHECK(durable.has_value());
+    CHECK(durable->size() == 8);
+    CHECK(*durable == "abcdefgh" || *durable == "abXdefgh");
+    std::cout << "[PASS] test_virtual_disk_pwrite_torn_write_preserves_untouched_tail ("
+              << *durable << ")\n";
+}
+
+
+int main() {
+    test_virtual_disk_fsync_rollback_and_torn_write();
+    test_virtual_disk_torn_write_strict_lower_bound_and_self_rename();
+    test_virtual_disk_pwrite_torn_write_preserves_untouched_tail();
+    std::cout << "tests/test_disk.cpp: " << 3 << " tests passed.\n";
+    return 0;
+}

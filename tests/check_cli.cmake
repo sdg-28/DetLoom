@@ -1,0 +1,32 @@
+function(check_demo exe expected_code pattern)
+    execute_process(COMMAND "${exe}" ${ARGN}
+        RESULT_VARIABLE code OUTPUT_VARIABLE out ERROR_VARIABLE err TIMEOUT 60)
+    if(NOT "${code}" STREQUAL "${expected_code}" OR NOT "${out}${err}" MATCHES "${pattern}")
+        message(FATAL_ERROR "Unexpected result for ${ARGN} (exit ${code})\n${out}\n${err}")
+    endif()
+    set(demo_output "${out}" PARENT_SCOPE)
+endfunction()
+
+check_demo("${DEMO}" 2 "Usage" --seeds 0)
+check_demo("${DEMO}" 2 "Usage" --seeds 10bad)
+check_demo("${DEMO}" 2 "Usage" --unknown-option)
+check_demo("${DEMO}" 1 "Unknown: [1-9]" --seeds 40 --max-nodes 0)
+check_demo("${DEMO}" 0 "/[1-9][0-9]* .*Violations: 1 " --seeds 40 --inject-stale-read)
+foreach(threads IN ITEMS 1 4)
+    check_demo("${DEMO}" 0 "Passed: [0-9]+/350 .*Violations: [1-9][0-9]* .*Unknown: 0 "
+               --seeds 350 --threads ${threads} --inject-stale-read --all-seeds)
+    if(threads EQUAL 1)
+        set(serial_output "${demo_output}")
+    elseif(NOT demo_output STREQUAL serial_output)
+        message(FATAL_ERROR "Serial and parallel campaign outputs differ")
+    endif()
+endforeach()
+
+# Using the existing build directory as an output file must fail on every OS.
+check_demo("${DEMO}" 1 "failed to write trace" --seeds 40 --inject-stale-read --trace-out "${CMAKE_CURRENT_BINARY_DIR}")
+check_demo("${RAFT}" 2 "Usage" --seeds 10bad)
+check_demo("${RAFT}" 2 "Usage" --seed -1)
+check_demo("${WAL}" 2 "Usage" --seeds -1)
+check_demo("${WAL}" 0 "ReplayOK: YES" --seeds 2 --inject-missing-fsync --no-shrink)
+check_demo("${WAL}" 1 "failed to write trace" --seeds 2 --inject-missing-fsync --trace-out "${CMAKE_CURRENT_BINARY_DIR}")
+check_demo("${WAL}" 1 "failed to write trace" --seeds 1 --trace-out "${CMAKE_CURRENT_BINARY_DIR}")

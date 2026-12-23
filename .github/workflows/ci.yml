@@ -1,0 +1,125 @@
+name: DetLoom CI
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build-and-test:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Ubuntu GCC (Release + NDEBUG)
+            os: ubuntu-latest
+            cxx: g++
+            build_type: Release
+            sanitizers: "OFF"
+          - name: Ubuntu GCC (ASan + UBSan)
+            os: ubuntu-latest
+            cxx: g++
+            build_type: RelWithDebInfo
+            sanitizers: "ON"
+          - name: Ubuntu Clang (Release)
+            os: ubuntu-latest
+            cxx: clang++
+            build_type: Release
+            sanitizers: "OFF"
+          - name: Windows MSVC (Release)
+            os: windows-latest
+            cxx: cl
+            build_type: Release
+            sanitizers: "OFF"
+          - name: macOS AppleClang (Release)
+            os: macos-latest
+            cxx: clang++
+            build_type: Release
+            sanitizers: "OFF"
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure CMake
+        shell: bash
+        env:
+          MSYS_NO_PATHCONV: 1
+        run: |
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            cmake -S . -B build -DCMAKE_BUILD_TYPE=${{ matrix.build_type }} -DDETLOOM_WERROR=ON -DDETLOOM_SANITIZERS=${{ matrix.sanitizers }}
+          else
+            CXX=${{ matrix.cxx }} cmake -S . -B build -DCMAKE_BUILD_TYPE=${{ matrix.build_type }} -DDETLOOM_WERROR=ON -DDETLOOM_SANITIZERS=${{ matrix.sanitizers }}
+          fi
+
+      - name: Build
+        shell: bash
+        run: cmake --build build --config ${{ matrix.build_type }} --parallel
+
+      - name: Run CTest
+        shell: bash
+        run: ctest --test-dir build -C ${{ matrix.build_type }} --output-on-failure --timeout 120
+
+      - name: Verify CMake Install
+        shell: bash
+        run: cmake --install build --config ${{ matrix.build_type }} --prefix build/install
+
+      - name: Run Demos
+        shell: bash
+        run: |
+          if [ -f build/raft_election_demo ]; then
+            ./build/raft_election_demo --seeds 50 --threads 2
+            ./build/replicated_kv_demo --seeds 20 --inject-missing-fsync
+            ./build/io_adapter_demo
+            ./build/linearizability_kv_demo --seeds 40 --threads 2
+            ./build/linearizability_kv_demo --seeds 40 --inject-stale-read
+          elif [ -f build/${{ matrix.build_type }}/raft_election_demo.exe ]; then
+            ./build/${{ matrix.build_type }}/raft_election_demo.exe --seeds 50 --threads 2
+            ./build/${{ matrix.build_type }}/replicated_kv_demo.exe --seeds 20 --inject-missing-fsync
+            ./build/${{ matrix.build_type }}/io_adapter_demo.exe
+            ./build/${{ matrix.build_type }}/linearizability_kv_demo.exe --seeds 40 --threads 2
+            ./build/${{ matrix.build_type }}/linearizability_kv_demo.exe --seeds 40 --inject-stale-read
+          else
+            echo "Demo executables missing" >&2
+            exit 1
+          fi
+
+      - name: Verify Downstream find_package(DetLoom REQUIRED)
+        shell: bash
+        run: |
+          mkdir -p build/consumer
+          cat > build/consumer/CMakeLists.txt << 'EOF'
+          cmake_minimum_required(VERSION 3.16)
+          project(detloom_consumer LANGUAGES CXX)
+          # The imported DetLoom target must raise this to C++20.
+          set(CMAKE_CXX_STANDARD 17)
+          set(CMAKE_CXX_STANDARD_REQUIRED ON)
+          find_package(DetLoom REQUIRED)
+          add_executable(consumer main.cpp)
+          target_link_libraries(consumer PRIVATE detloom::detloom)
+          EOF
+          cat > build/consumer/main.cpp << 'EOF'
+          #include "detloom/sim.hpp"
+          #include "detloom/linearizability.hpp"
+          int main() {
+              detloom::Sim sim(1);
+              detloom::LinearizabilityChecker chk;
+              return chk.check().linearizable ? 0 : 1;
+          }
+          EOF
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            cmake -S build/consumer -B build/consumer/out -DCMAKE_BUILD_TYPE=${{ matrix.build_type }} -DCMAKE_PREFIX_PATH="$PWD/build/install"
+          else
+            CXX=${{ matrix.cxx }} cmake -S build/consumer -B build/consumer/out -DCMAKE_BUILD_TYPE=${{ matrix.build_type }} -DCMAKE_PREFIX_PATH="$PWD/build/install"
+          fi
+          cmake --build build/consumer/out --config ${{ matrix.build_type }} --parallel
+          if [ -f build/consumer/out/consumer ]; then
+            ./build/consumer/out/consumer
+          elif [ -f build/consumer/out/${{ matrix.build_type }}/consumer.exe ]; then
+            ./build/consumer/out/${{ matrix.build_type }}/consumer.exe
+          else
+            echo "Consumer executable missing" >&2
+            exit 1
+          fi

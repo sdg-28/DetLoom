@@ -1,0 +1,691 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>DetLoom Trace Timeline</title>
+<style>
+  :root {
+    --bg: #F4F3EF;
+    --surface: #FFFFFF;
+    --surface-alt: #ECEAE3;
+    --border: #DCD9CF;
+    --ink: #181818;
+    --ink-muted: #5C5A54;
+    --orange: #E8501A;
+    --blue: #255C8A;
+    --green: #1E6E52;
+    --amber: #A66E12;
+    --purple: #6A4C93;
+    --mono: 'JetBrains Mono', 'Cascadia Code', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    --sans: 'Space Grotesk', 'MiSans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    background: var(--bg);
+    color: var(--ink);
+    font-family: var(--sans);
+    line-height: 1.45;
+    padding: 20px 24px 40px;
+  }
+  .header {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    align-items: center;
+    gap: 16px;
+    padding-bottom: 16px;
+    border-bottom: 1px solid var(--border);
+    margin-bottom: 18px;
+  }
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+  }
+  .brand-mark {
+    width: 14px;
+    height: 14px;
+    background: var(--orange);
+    border-radius: 2px;
+  }
+  .brand h1 {
+    font-size: 18px;
+    font-weight: 700;
+    letter-spacing: -0.02em;
+  }
+  .brand span {
+    font-family: var(--mono);
+    font-size: 12px;
+    color: var(--ink-muted);
+    background: var(--surface-alt);
+    padding: 2px 8px;
+    border-radius: 3px;
+    border: 1px solid var(--border);
+  }
+  .controls {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 10px;
+  }
+  .btn {
+    font-family: var(--mono);
+    font-size: 12px;
+    padding: 6px 12px;
+    background: var(--surface);
+    color: var(--ink);
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    cursor: pointer;
+    transition: border-color 0.15s, background 0.15s;
+  }
+  .btn:hover { border-color: var(--ink); }
+  .btn-primary {
+    background: var(--ink);
+    color: #FFFFFF;
+    border-color: var(--ink);
+  }
+  .btn-primary:hover { background: #333333; }
+  input[type="file"] { display: none; }
+
+  .kpi-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+    gap: 12px;
+    margin-bottom: 18px;
+  }
+  .kpi {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 12px 14px;
+  }
+  .kpi-label {
+    font-family: var(--mono);
+    font-size: 11px;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: var(--ink-muted);
+    margin-bottom: 4px;
+  }
+  .kpi-val {
+    font-family: var(--mono);
+    font-size: 18px;
+    font-weight: 700;
+    color: var(--ink);
+  }
+  .kpi-val.danger { color: var(--orange); }
+  .kpi-val.ok { color: var(--green); }
+
+  .toolbar {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    align-items: center;
+    gap: 12px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 10px 14px;
+    margin-bottom: 14px;
+  }
+  .filters {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    align-items: center;
+  }
+  .pill {
+    font-family: var(--mono);
+    font-size: 11px;
+    padding: 4px 10px;
+    border-radius: 3px;
+    border: 1px solid var(--border);
+    background: var(--surface-alt);
+    color: var(--ink-muted);
+    cursor: pointer;
+    user-select: none;
+  }
+  .pill.active {
+    background: var(--ink);
+    color: #FFFFFF;
+    border-color: var(--ink);
+  }
+  .zoom-box {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-family: var(--mono);
+    font-size: 12px;
+    color: var(--ink-muted);
+  }
+
+  .panel {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    overflow: hidden;
+    margin-bottom: 16px;
+  }
+  .panel-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    padding: 10px 14px;
+    background: var(--surface-alt);
+    border-bottom: 1px solid var(--border);
+    font-family: var(--mono);
+    font-size: 12px;
+    font-weight: 600;
+  }
+  .timeline-scroll {
+    overflow-x: auto;
+    padding: 8px 0;
+  }
+  .dropzone {
+    border: 2px dashed var(--border);
+    border-radius: 6px;
+    padding: 40px 20px;
+    text-align: center;
+    color: var(--ink-muted);
+    font-family: var(--mono);
+    font-size: 13px;
+    margin: 16px;
+  }
+  .dropzone.drag { border-color: var(--orange); background: #FFF7F4; color: var(--ink); }
+
+  .inspector {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 16px;
+  }
+  @media (max-width: 900px) {
+    .inspector { grid-template-columns: 1fr; }
+  }
+  .detail-box {
+    padding: 14px;
+    font-family: var(--mono);
+    font-size: 12px;
+    white-space: pre-wrap;
+    word-break: break-all;
+    min-height: 160px;
+  }
+  .event-table-wrap {
+    max-height: 320px;
+    overflow-y: auto;
+  }
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    font-family: var(--mono);
+    font-size: 11.5px;
+  }
+  th, td {
+    text-align: left;
+    padding: 6px 10px;
+    border-bottom: 1px solid var(--border);
+  }
+  th {
+    position: sticky;
+    top: 0;
+    background: var(--surface-alt);
+    font-weight: 600;
+    color: var(--ink-muted);
+  }
+  tr.ev-row { cursor: pointer; }
+  tr.ev-row:hover { background: #F8F7F3; }
+  tr.ev-row.selected { background: #FFF1EB; }
+  .tag {
+    display: inline-block;
+    padding: 1px 6px;
+    border-radius: 3px;
+    font-size: 10.5px;
+    font-weight: 600;
+    color: #FFFFFF;
+  }
+  .banner-fail {
+    background: #FFF1EB;
+    border: 1px solid var(--orange);
+    border-left: 4px solid var(--orange);
+    border-radius: 4px;
+    padding: 10px 14px;
+    margin-bottom: 16px;
+    font-family: var(--mono);
+    font-size: 12.5px;
+    color: #9E2E08;
+    display: none;
+  }
+</style>
+</head>
+<body>
+  <div class="header">
+    <div class="brand">
+      <div class="brand-mark"></div>
+      <h1>DetLoom Trace Timeline</h1>
+      <span id="traceTitle">v1.1.0 Offline Viewer</span>
+    </div>
+    <div class="controls">
+      <label class="btn btn-primary" for="fileInput">Load JSONL Trace</label>
+      <input type="file" id="fileInput" accept=".jsonl,.json,.txt" />
+      <button class="btn" id="btnResetZoom">Reset Zoom</button>
+    </div>
+  </div>
+
+  <div id="failBanner" class="banner-fail"></div>
+
+  <div class="kpi-grid">
+    <div class="kpi"><div class="kpi-label">Total Events</div><div class="kpi-val" id="kpiEvents">0</div></div>
+    <div class="kpi"><div class="kpi-label">Virtual Span</div><div class="kpi-val" id="kpiSpan">0.00 ms</div></div>
+    <div class="kpi"><div class="kpi-label">Hosts</div><div class="kpi-val" id="kpiHosts">0</div></div>
+    <div class="kpi"><div class="kpi-label">Faults / Resets</div><div class="kpi-val" id="kpiFaults">0</div></div>
+    <div class="kpi"><div class="kpi-label">Invariant Status</div><div class="kpi-val ok" id="kpiStatus">PASS</div></div>
+  </div>
+
+  <div class="toolbar">
+    <div class="filters" id="filterBar">
+      <span class="pill active" data-cat="tcp">TCP</span>
+      <span class="pill active" data-cat="net">UDP / Net</span>
+      <span class="pill active" data-cat="disk">VirtualDisk</span>
+      <span class="pill active" data-cat="lifecycle">Crash / Partition / Clock</span>
+      <span class="pill active" data-cat="note">Notes / Invariants</span>
+    </div>
+    <div class="zoom-box">
+      <span>Zoom</span>
+      <input type="range" id="zoomSlider" min="1" max="8" step="0.5" value="1" />
+      <span id="zoomLabel">1.0x</span>
+    </div>
+  </div>
+
+  <div class="panel">
+    <div class="panel-head">
+      <span>Multi-Host Swimlane Diagram (SVG)</span>
+      <span id="swimMeta">Drop a .jsonl trace file below or click Load JSONL Trace</span>
+    </div>
+    <div class="timeline-scroll" id="timelineContainer">
+      <div class="dropzone" id="dropzone">
+        Drop any DetLoom TraceLog <strong>.jsonl</strong> file here to visualize virtual-time message flows, crashes, disk rollbacks, and invariant failures offline.
+      </div>
+    </div>
+  </div>
+
+  <div class="inspector">
+    <div class="panel">
+      <div class="panel-head"><span>Selected Event Inspector</span><span id="selSeq">None</span></div>
+      <div class="detail-box" id="detailBox">Click any marker on the SVG timeline or any row in the event log to inspect full event metadata.</div>
+    </div>
+    <div class="panel">
+      <div class="panel-head"><span>Event Stream</span><span id="rowCount">0 rows</span></div>
+      <div class="event-table-wrap">
+        <table>
+          <thead>
+            <tr><th>Seq</th><th>Time (ms)</th><th>Kind</th><th>Actor</th><th>Target</th><th>Detail</th></tr>
+          </thead>
+          <tbody id="eventTbody"></tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+
+<script>
+// Optional pre-injected trace payload (populated by tools/render_trace.py)
+window.__DETLOOM_TRACE__ = window.__DETLOOM_TRACE__ || null;
+window.__DETLOOM_TITLE__ = window.__DETLOOM_TITLE__ || null;
+
+const COLORS = {
+  tcp: '#255C8A',
+  net: '#3A7CA5',
+  disk: '#A66E12',
+  fsync: '#1E6E52',
+  fault: '#E8501A',
+  heal: '#1E6E52',
+  note: '#6A4C93',
+  neutral: '#5C5A54'
+};
+
+let allEvents = [];
+let activeCats = new Set(['tcp', 'net', 'disk', 'lifecycle', 'note']);
+let zoom = 1.0;
+let selectedSeq = null;
+
+function eventCategory(kind) {
+  if (kind.startsWith('tcp_')) return 'tcp';
+  if (kind === 'net_send' || kind === 'net_deliver' || kind === 'net_drop' || kind === 'net_dup') return 'net';
+  if (kind.startsWith('disk_')) return 'disk';
+  if (kind === 'host_crash' || kind === 'host_restart' || kind === 'host_start' ||
+      kind === 'host_pause' || kind === 'host_resume' ||
+      kind === 'net_partition' || kind === 'net_heal' || kind === 'clock_jump' || kind === 'chaos_action') return 'lifecycle';
+  return 'note';
+}
+
+function eventColor(kind) {
+  if (kind === 'invariant_fail' || kind === 'host_crash' || kind === 'tcp_reset' ||
+      kind === 'disk_crash_rollback' || kind === 'disk_torn_write' || kind === 'disk_corrupt' ||
+      kind === 'net_partition' || kind === 'net_drop') return COLORS.fault;
+  if (kind === 'host_pause') return COLORS.disk;
+  if (kind === 'disk_fsync' || kind === 'net_heal' || kind === 'host_restart' || kind === 'host_resume') return COLORS.fsync;
+  if (kind.startsWith('tcp_')) return COLORS.tcp;
+  if (kind.startsWith('net_')) return COLORS.net;
+  if (kind.startsWith('disk_')) return COLORS.disk;
+  if (kind === 'note' || kind === 'clock_jump') return COLORS.note;
+  return COLORS.neutral;
+}
+
+function parseJsonl(text) {
+  const out = [];
+  for (const line of text.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    try { out.push(JSON.parse(trimmed)); } catch (_) {}
+  }
+  return out;
+}
+
+function loadEvents(events, title) {
+  allEvents = events;
+  if (title) document.getElementById('traceTitle').textContent = title;
+  selectedSeq = null;
+  renderAll();
+}
+
+function renderAll() {
+  if (!allEvents.length) return;
+  const filtered = allEvents.filter(e => activeCats.has(eventCategory(e.kind)));
+
+  // Collect hosts in deterministic order (filter targets by event kind, never by '.')
+  const HOST_TARGET_KINDS = new Set([
+    'net_send', 'net_deliver', 'net_drop', 'net_dup', 'net_partition', 'net_heal',
+    'tcp_connect', 'tcp_accept', 'tcp_send', 'tcp_recv', 'tcp_close', 'tcp_reset', 'chaos_action'
+  ]);
+  const hostSet = new Set();
+  for (const e of allEvents) {
+    if (e.actor && e.actor !== 'sim' && e.actor !== '*' && e.kind !== 'invariant_fail') hostSet.add(e.actor);
+    if (e.target && e.target !== '*' && HOST_TARGET_KINDS.has(e.kind)) {
+      hostSet.add(e.target);
+    }
+  }
+  const hosts = Array.from(hostSet);
+  hosts.push('sim / invariant');
+
+  let maxNs = 1;
+  for (const e of allEvents) {
+    const t = e.time_ns || 0;
+    if (t > maxNs) maxNs = t;
+  }
+  const faultCount = allEvents.filter(e =>
+    e.kind === 'host_crash' || e.kind === 'host_pause' || e.kind === 'net_partition' || e.kind === 'tcp_reset' ||
+    e.kind === 'disk_crash_rollback' || e.kind === 'disk_torn_write' || e.kind === 'disk_corrupt' ||
+    e.kind === 'net_drop'
+  ).length;
+  const failEv = allEvents.find(e => e.kind === 'invariant_fail');
+
+  document.getElementById('kpiEvents').textContent = String(allEvents.length);
+  document.getElementById('kpiSpan').textContent = (maxNs / 1e6).toFixed(2) + ' ms';
+  document.getElementById('kpiHosts').textContent = String(hosts.length - 1);
+  document.getElementById('kpiFaults').textContent = String(faultCount);
+
+  const stEl = document.getElementById('kpiStatus');
+  const banner = document.getElementById('failBanner');
+  if (failEv) {
+    stEl.textContent = 'VIOLATION';
+    stEl.className = 'kpi-val danger';
+    banner.style.display = 'block';
+    banner.textContent = 'INVARIANT VIOLATION at ' + (failEv.time_ns / 1e6).toFixed(2) + ' ms [' + failEv.actor + ']: ' + failEv.detail;
+  } else {
+    stEl.textContent = 'PASS';
+    stEl.className = 'kpi-val ok';
+    banner.style.display = 'none';
+  }
+
+  document.getElementById('swimMeta').textContent =
+    filtered.length + ' visible events across ' + (hosts.length - 1) + ' hosts';
+
+  renderSvg(filtered, hosts, maxNs);
+  renderTable(filtered);
+}
+
+function renderSvg(events, hosts, maxNs) {
+  const container = document.getElementById('timelineContainer');
+  const leftPad = 140;
+  const rightPad = 40;
+  const topPad = 34;
+  const laneH = 54;
+  const baseW = Math.max(820, container.clientWidth - 20);
+  const plotW = Math.round((baseW - leftPad - rightPad) * zoom);
+  const svgW = leftPad + plotW + rightPad;
+  const svgH = topPad + hosts.length * laneH + 26;
+
+  const xOf = (ns) => leftPad + (ns / maxNs) * plotW;
+  const yOf = (host) => {
+    const idx = hosts.indexOf(host);
+    return topPad + (idx >= 0 ? idx : hosts.length - 1) * laneH + laneH / 2;
+  };
+
+  let parts = [];
+  parts.push(`<svg width="${svgW}" height="${svgH}" xmlns="http://www.w3.org/2000/svg" style="display:block;font-family:var(--mono)">`);
+  parts.push(`<defs>
+    <marker id="arr-blue" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto"><path d="M0,1 L7,4 L0,7 Z" fill="${COLORS.tcp}"/></marker>
+    <marker id="arr-red" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto"><path d="M0,1 L7,4 L0,7 Z" fill="${COLORS.fault}"/></marker>
+  </defs>`);
+
+  // Time grid ticks
+  const ticks = 8;
+  for (let i = 0; i <= ticks; i++) {
+    const tNs = (maxNs * i) / ticks;
+    const x = xOf(tNs);
+    parts.push(`<line x1="${x}" y1="${topPad - 10}" x2="${x}" y2="${svgH - 16}" stroke="#ECEAE3" stroke-width="1"/>`);
+    parts.push(`<text x="${x}" y="18" text-anchor="middle" font-size="10" fill="#5C5A54">${(tNs / 1e6).toFixed(1)}ms</text>`);
+  }
+
+  // Host swimlanes
+  hosts.forEach((h, idx) => {
+    const y = topPad + idx * laneH + laneH / 2;
+    parts.push(`<rect x="0" y="${topPad + idx * laneH}" width="${svgW}" height="${laneH}" fill="${idx % 2 === 0 ? '#FFFFFF' : '#FAF9F5'}"/>`);
+    parts.push(`<line x1="${leftPad}" y1="${y}" x2="${svgW - rightPad}" y2="${y}" stroke="#DCD9CF" stroke-width="1"/>`);
+    parts.push(`<text x="14" y="${y + 4}" font-size="12" font-weight="600" fill="#181818">${escapeXml(h)}</text>`);
+  });
+
+  // Shaded crash intervals per host
+  const crashStart = {};
+  for (const e of allEvents) {
+    if (e.kind === 'host_crash') {
+      crashStart[e.actor] = e.time_ns;
+    } else if (e.kind === 'host_restart' && crashStart[e.actor] !== undefined) {
+      const x1 = xOf(crashStart[e.actor]);
+      const x2 = xOf(e.time_ns);
+      const idx = hosts.indexOf(e.actor);
+      if (idx >= 0) {
+        parts.push(`<rect x="${x1}" y="${topPad + idx * laneH + 6}" width="${Math.max(3, x2 - x1)}" height="${laneH - 12}" fill="rgba(232,80,26,0.14)" stroke="${COLORS.fault}" stroke-dasharray="3 2"/>`);
+      }
+      delete crashStart[e.actor];
+    }
+  }
+  // Open-ended crash bands for hosts that crashed and did not restart before maxNs
+  for (const [host, startNs] of Object.entries(crashStart)) {
+    const x1 = xOf(startNs);
+    const x2 = xOf(maxNs);
+    const idx = hosts.indexOf(host);
+    if (idx >= 0) {
+      parts.push(`<rect x="${x1}" y="${topPad + idx * laneH + 6}" width="${Math.max(3, x2 - x1)}" height="${laneH - 12}" fill="rgba(232,80,26,0.14)" stroke="${COLORS.fault}" stroke-dasharray="3 2"/>`);
+    }
+  }
+
+  // Shaded GC/SIGSTOP pause intervals per host
+  const pauseStart = {};
+  for (const e of allEvents) {
+    if (e.kind === 'host_pause') {
+      pauseStart[e.actor] = e.time_ns;
+    } else if ((e.kind === 'host_resume' || e.kind === 'host_crash') && pauseStart[e.actor] !== undefined) {
+      const x1 = xOf(pauseStart[e.actor]);
+      const x2 = xOf(e.time_ns);
+      const idx = hosts.indexOf(e.actor);
+      if (idx >= 0) {
+        parts.push(`<rect x="${x1}" y="${topPad + idx * laneH + 8}" width="${Math.max(3, x2 - x1)}" height="${laneH - 16}" fill="rgba(166,110,18,0.16)" stroke="${COLORS.disk}" stroke-dasharray="2 2"/>`);
+      }
+      delete pauseStart[e.actor];
+    }
+  }
+  for (const [host, startNs] of Object.entries(pauseStart)) {
+    const x1 = xOf(startNs);
+    const x2 = xOf(maxNs);
+    const idx = hosts.indexOf(host);
+    if (idx >= 0) {
+      parts.push(`<rect x="${x1}" y="${topPad + idx * laneH + 8}" width="${Math.max(3, x2 - x1)}" height="${laneH - 16}" fill="rgba(166,110,18,0.16)" stroke="${COLORS.disk}" stroke-dasharray="2 2"/>`);
+    }
+  }
+
+  // Events
+  for (const e of events) {
+    const x = xOf(e.time_ns || 0);
+    const col = eventColor(e.kind);
+    const isSel = selectedSeq === e.seq;
+    const isMsg = (e.kind === 'tcp_send' || e.kind === 'net_send' || e.kind === 'tcp_reset' || e.kind === 'tcp_connect') &&
+                  hosts.includes(e.actor) && hosts.includes(e.target);
+
+    if (e.kind === 'invariant_fail') {
+      parts.push(`<line x1="${x}" y1="${topPad - 8}" x2="${x}" y2="${svgH - 14}" stroke="${COLORS.fault}" stroke-width="2" stroke-dasharray="4 3"/>`);
+      const y = yOf('sim / invariant');
+      parts.push(`<polygon data-ev-seq="${e.seq}" points="${x},${y - 8} ${x + 8},${y} ${x},${y + 8} ${x - 8},${y}" fill="${COLORS.fault}" stroke="#181818" stroke-width="${isSel ? 2 : 1}" style="cursor:pointer" onclick="selectEvent(${e.seq})"><title>${escapeXml(e.kind + ': ' + e.detail)}</title></polygon>`);
+      continue;
+    }
+
+    if (isMsg) {
+      const y1 = yOf(e.actor);
+      const y2 = yOf(e.target);
+      const marker = e.kind === 'tcp_reset' ? 'url(#arr-red)' : 'url(#arr-blue)';
+      parts.push(`<line data-ev-seq="${e.seq}" x1="${x}" y1="${y1}" x2="${x + 12}" y2="${y2}" stroke="${col}" stroke-width="${isSel ? 2.5 : 1.2}" stroke-opacity="0.78" marker-end="${marker}" style="cursor:pointer" onclick="selectEvent(${e.seq})"><title>${escapeXml(e.kind + ' ' + e.actor + ' -> ' + e.target + ' ' + e.detail)}</title></line>`);
+    } else {
+      const laneHost = hosts.includes(e.actor) ? e.actor : 'sim / invariant';
+      const y = yOf(laneHost);
+      const r = (e.kind === 'host_crash' || e.kind === 'disk_crash_rollback' || e.kind === 'disk_torn_write') ? 6 : 4.2;
+      parts.push(`<circle data-ev-seq="${e.seq}" data-base-r="${r}" cx="${x}" cy="${y}" r="${isSel ? r + 2 : r}" fill="${col}" stroke="${isSel ? '#181818' : '#FFFFFF'}" stroke-width="${isSel ? 2 : 1}" style="cursor:pointer" onclick="selectEvent(${e.seq})"><title>${escapeXml(e.kind + ' [' + e.actor + '] ' + e.detail)}</title></circle>`);
+    }
+  }
+
+  parts.push(`</svg>`);
+  container.innerHTML = parts.join('');
+}
+
+function renderTable(events) {
+  const tbody = document.getElementById('eventTbody');
+  document.getElementById('rowCount').textContent = events.length + ' rows';
+  const rows = events.map(e => {
+    const col = eventColor(e.kind);
+    const sel = selectedSeq === e.seq ? ' selected' : '';
+    return `<tr class="ev-row${sel}" data-row-seq="${e.seq}" onclick="selectEvent(${e.seq})">
+      <td>${e.seq}</td>
+      <td>${((e.time_ns || 0) / 1e6).toFixed(2)}</td>
+      <td><span class="tag" style="background:${col}">${escapeXml(e.kind)}</span></td>
+      <td>${escapeXml(e.actor || '')}</td>
+      <td>${escapeXml(e.target || '')}</td>
+      <td>${escapeXml(e.detail || '')}</td>
+    </tr>`;
+  });
+  tbody.innerHTML = rows.join('');
+}
+
+function applySelectionHighlight(prevSeq, nextSeq) {
+  if (prevSeq !== null) {
+    const oldRow = document.querySelector(`tr[data-row-seq="${prevSeq}"]`);
+    if (oldRow) oldRow.classList.remove('selected');
+    const oldEl = document.querySelector(`[data-ev-seq="${prevSeq}"]`);
+    if (oldEl) {
+      if (oldEl.tagName === 'circle') {
+        oldEl.setAttribute('r', oldEl.dataset.baseR || '4.2');
+        oldEl.setAttribute('stroke', '#FFFFFF');
+        oldEl.setAttribute('stroke-width', '1');
+      } else if (oldEl.tagName === 'line') {
+        oldEl.setAttribute('stroke-width', '1.2');
+      } else if (oldEl.tagName === 'polygon') {
+        oldEl.setAttribute('stroke-width', '1');
+      }
+    }
+  }
+  if (nextSeq !== null) {
+    const newRow = document.querySelector(`tr[data-row-seq="${nextSeq}"]`);
+    if (newRow) newRow.classList.add('selected');
+    const newEl = document.querySelector(`[data-ev-seq="${nextSeq}"]`);
+    if (newEl) {
+      if (newEl.tagName === 'circle') {
+        const baseR = parseFloat(newEl.dataset.baseR || '4.2');
+        newEl.setAttribute('r', String(baseR + 2));
+        newEl.setAttribute('stroke', '#181818');
+        newEl.setAttribute('stroke-width', '2');
+      } else if (newEl.tagName === 'line') {
+        newEl.setAttribute('stroke-width', '2.5');
+      } else if (newEl.tagName === 'polygon') {
+        newEl.setAttribute('stroke-width', '2');
+      }
+    }
+  }
+}
+
+function selectEvent(seq) {
+  const prev = selectedSeq;
+  selectedSeq = seq;
+  const ev = allEvents.find(e => e.seq === seq);
+  if (ev) {
+    document.getElementById('selSeq').textContent = 'seq #' + ev.seq;
+    document.getElementById('detailBox').textContent = JSON.stringify(ev, null, 2);
+  }
+  applySelectionHighlight(prev, selectedSeq);
+}
+
+function escapeXml(s) {
+  return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+}
+
+// File picker & drag-drop
+document.getElementById('fileInput').addEventListener('change', (ev) => {
+  const f = ev.target.files[0];
+  if (!f) return;
+  const reader = new FileReader();
+  reader.onload = () => loadEvents(parseJsonl(reader.result), f.name);
+  reader.readAsText(f);
+});
+
+const tc = document.getElementById('timelineContainer');
+tc.addEventListener('dragover', (e) => { e.preventDefault(); const dz = document.getElementById('dropzone'); if (dz) dz.classList.add('drag'); });
+tc.addEventListener('dragleave', () => { const dz = document.getElementById('dropzone'); if (dz) dz.classList.remove('drag'); });
+tc.addEventListener('drop', (e) => {
+  e.preventDefault();
+  const f = e.dataTransfer.files[0];
+  if (!f) return;
+  const reader = new FileReader();
+  reader.onload = () => loadEvents(parseJsonl(reader.result), f.name);
+  reader.readAsText(f);
+});
+
+document.getElementById('filterBar').addEventListener('click', (e) => {
+  const pill = e.target.closest('.pill');
+  if (!pill) return;
+  const cat = pill.dataset.cat;
+  if (activeCats.has(cat)) {
+    activeCats.delete(cat);
+    pill.classList.remove('active');
+  } else {
+    activeCats.add(cat);
+    pill.classList.add('active');
+  }
+  renderAll();
+});
+
+document.getElementById('zoomSlider').addEventListener('input', (e) => {
+  zoom = parseFloat(e.target.value);
+  document.getElementById('zoomLabel').textContent = zoom.toFixed(1) + 'x';
+  renderAll();
+});
+
+document.getElementById('btnResetZoom').addEventListener('click', () => {
+  zoom = 1.0;
+  document.getElementById('zoomSlider').value = '1';
+  document.getElementById('zoomLabel').textContent = '1.0x';
+  renderAll();
+});
+
+if (Array.isArray(window.__DETLOOM_TRACE__) && window.__DETLOOM_TRACE__.length > 0) {
+  loadEvents(window.__DETLOOM_TRACE__, window.__DETLOOM_TITLE__ || 'Embedded Trace');
+}
+</script>
+</body>
+</html>

@@ -1,0 +1,19 @@
+# Build directories
+build/
+build-*/
+cmake-build-*/
+out/
+
+# Generated trace & report outputs
+*.jsonl
+*.html
+!tools/trace_viewer.html
+
+# IDE & OS metadata
+.idea/
+.vscode/
+.vs/
+*.user
+*.suo
+.DS_Store
+Thumbs.db
