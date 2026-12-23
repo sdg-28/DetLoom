@@ -100,8 +100,13 @@ if(DETLOOM_BUILD_TESTS)
         ${NURAFT_SRC_ROOT}/include ${NURAFT_SRC_ROOT}/include/libnuraft)
     detloom_set_warnings(nuraft_storage_test)
     add_test(NAME detloom_nuraft_storage COMMAND nuraft_storage_test)
+    set(DETLOOM_NURAFT_PIN_LIBSTDCXX_FP OFF)
+    if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+        set(DETLOOM_NURAFT_PIN_LIBSTDCXX_FP ON)
+    endif()
     add_test(NAME detloom_nuraft_cli COMMAND ${CMAKE_COMMAND}
         -DDEMO=$<TARGET_FILE:nuraft_dst_showcase>
+        -DPIN_LIBSTDCXX_FP=${DETLOOM_NURAFT_PIN_LIBSTDCXX_FP}
         -P ${CMAKE_CURRENT_SOURCE_DIR}/check_cli.cmake)
     add_test(NAME detloom_nuraft_showcase
         COMMAND $<TARGET_FILE:nuraft_dst_showcase> --mode chaos --seeds 25 --threads 2 --no-shrink --expect-bug)

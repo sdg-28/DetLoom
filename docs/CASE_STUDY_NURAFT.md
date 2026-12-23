@@ -25,6 +25,7 @@ The simulator wraps each state file and the entire log in a length and FNV-1a ch
 - **Replication batching**: Default showcase CLI uses `raft_params::with_max_append_size(1)` (configurable via `--max-append-size`) to increase log-step granularity during partition shifts.
 - **Scheduling & Clocks**: Background commit/append OS threads are replaced by `DetLoomGlobalMgr` dispatching `commit_in_bg_exec(0)` / `append_entries_in_bg_exec()` on DetLoom's single-threaded `Scheduler`. Wall-clock `peer::reconn_backoff_` is disabled via NuRaft's `debugging_options::disable_reconn_backoff_`.
 - **Storage**: `log_store` and `state_mgr` persist serialized state onto DetLoom's synchronous `HostDisk` (`VirtualDisk`). In `--mode chaos`, `durable_fsync=true` flushes both temp files and unlink tombstones; `--mode missing-fsync` intentionally disables `fsync()` to exercise an `[INJECTED DURABILITY FAULT]`.
+- **Cross-STL Replay Scope**: While DetLoom's own core engine is bit-identical across GCC, Clang, AppleClang, and MSVC, unmodified upstream `eBay/NuRaft` iterates `std::unordered_map<int32, ptr<peer>> peers_` (`raft_server.hxx:1493`). Consequently, exact pinned seeds and fingerprints (`0x2c1cd5137c909e7d` / `0xa671b8e8f63e15e5`) match across identical STL implementations (`libstdc++` on Linux GCC Release, Linux GCC ASan+UBSan, and Windows MinGW GCC), whereas `MSVC STL` follows its own deterministic hash-bucket iteration order and independently verifies `[REPLAY MATCH]`, `ddmin` shrinking, and JSONL trace invariants.
 
 ---
 

@@ -32,8 +32,16 @@ function(check_replay mode seed time fp)
     endforeach()
 endfunction()
 
-check_replay(chaos 10 7743.38 0x2c1cd5137c909e7d)
-check_replay(missing-fsync 4 6101.55 0xa671b8e8f63e15e5)
+# Upstream eBay/NuRaft iterates std::unordered_map<int32, ptr<peer>> peers_ (raft_server.hxx:1493),
+# so exact seed/fingerprint baselines match across identical STL implementations (libstdc++ on
+# Linux GCC & Windows MinGW GCC), while MSVC STL / libc++ follow their own deterministic bucket
+# iteration order and still verify REPLAY MATCH, ddmin shrinking, and JSONL invariants below.
+if(PIN_LIBSTDCXX_FP)
+    check_replay(chaos 10 7743.38 0x2c1cd5137c909e7d)
+    check_replay(missing-fsync 4 6101.55 0xa671b8e8f63e15e5)
+else()
+    check_cli(0 "REPLAY MATCH" --mode chaos --seeds 25 --threads 2 --no-shrink --expect-bug)
+endif()
 
 set(trace "${CMAKE_CURRENT_BINARY_DIR}/short-replay.jsonl")
 file(REMOVE "${trace}")
@@ -44,15 +52,28 @@ if(NOT heals)
 endif()
 
 file(REMOVE "${trace}")
-check_cli(0 "Reduced faults: 41 -> 1 events" --mode missing-fsync --seed 7 --seeds 1
-    --duration-ms 2000 --expect-bug --trace-out "${trace}")
-file(STRINGS "${trace}" events)
-list(GET events 0 first)
-list(GET events -1 last)
-if(NOT first MATCHES [["detail":"seed=7"]] OR
-   NOT last MATCHES [["kind":"invariant_fail"]] OR
-   NOT last MATCHES [["actor":"RaftStateMachineSafety"]] OR
-   NOT last MATCHES [["time_ns":902541369,]])
-    message(FATAL_ERROR "Unexpected minimized trace ending: ${last}")
+if(PIN_LIBSTDCXX_FP)
+    check_cli(0 "Reduced faults: 41 -> 1 events" --mode missing-fsync --seed 7 --seeds 1
+        --duration-ms 2000 --expect-bug --trace-out "${trace}")
+    file(STRINGS "${trace}" events)
+    list(GET events 0 first)
+    list(GET events -1 last)
+    if(NOT first MATCHES [["detail":"seed=7"]] OR
+       NOT last MATCHES [["kind":"invariant_fail"]] OR
+       NOT last MATCHES [["actor":"RaftStateMachineSafety"]] OR
+       NOT last MATCHES [["time_ns":902541369,]])
+        message(FATAL_ERROR "Unexpected minimized trace ending: ${last}")
+    endif()
+else()
+    check_cli(0 "Reduced faults:" --mode missing-fsync --seeds 20 --duration-ms 2000
+        --expect-bug --trace-out "${trace}")
+    file(STRINGS "${trace}" events)
+    list(GET events 0 first)
+    list(GET events -1 last)
+    if(NOT first MATCHES [["kind":"sim_start"]] OR
+       NOT last MATCHES [["kind":"invariant_fail"]] OR
+       NOT last MATCHES [["actor":"RaftStateMachineSafety"]])
+        message(FATAL_ERROR "Unexpected minimized trace ending: ${last}")
+    endif()
 endif()
 file(REMOVE "${trace}")
