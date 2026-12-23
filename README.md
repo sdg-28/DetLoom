@@ -66,6 +66,24 @@ python3 tools/render_trace.py nuraft_bug.jsonl -o nuraft_bug.html
 
 ---
 
+## LevelDB crash recovery
+
+The optional [LevelDB harness](showcase/leveldb/) runs unmodified [Google LevelDB 1.23](https://github.com/google/leveldb/tree/99b3c03b3284f5886f9ef9a4ef703d57373e61be) on DetLoom's virtual disk. The core build remains dependency-free. Enable this experiment with:
+
+```bash
+cmake -S . -B build-leveldb -DCMAKE_BUILD_TYPE=Release -DDETLOOM_BUILD_LEVELDB_SHOWCASE=ON
+cmake --build build-leveldb --config Release --target leveldb_recovery --parallel
+ctest --test-dir build-leveldb -C Release -R detloom_leveldb_recovery --output-on-failure
+```
+
+For an offline build, add `-DFETCHCONTENT_SOURCE_DIR_LEVELDB=/absolute/path/to/leveldb` at configure time. Use the pinned checkout above.
+
+- Eight seeds tear an unsynced WAL tail. Each run verifies two crash/reopen cycles, checks both keys of every batch, and checks that the truncated batch stays absent.
+- A negative control acknowledges a WAL sync without performing it. The test requires loss of that batch and survival of the preceding synced batch. This fault is deliberately injected by the adapter.
+- A 64 KiB write buffer forces rotation. During `CompactRange` the harness copies disk state at table and MANIFEST appends and syncs. It also captures the two sides of a CURRENT rename on reopen. Each image undergoes crash rollback and must recover all 24 acknowledged batches without creating a replacement database.
+
+**Scope.** The workload uses one foreground writer and a real FIFO worker for background tasks. File operations are serialized. The harness drains the worker between compaction workload writes and tests recovery from copied disk states. OS thread scheduling, lock contention and whole-trace determinism are outside this experiment. The single-directory adapter models durable rename and unlink, snapshots readers at open, and leaves the clock to LevelDB. It does not simulate directory sync loss or a physical power cut inside a rename.
+
 ## Adopt in Existing C++ Projects (No Coroutine Rewrite Required)
 
 Existing C++ systems (`NuRaft`, `LevelDB`, `RocksDB`, `SQLite` VFS) typically expose callback or synchronous virtual interfaces rather than C++20 coroutines. DetLoom supports bridging them directly:

@@ -1,0 +1,206 @@
+#pragma once
+
+#include "detloom/disk.hpp"
+#include "leveldb/env.h"
+
+#include <algorithm>
+#include <condition_variable>
+#include <cstring>
+#include <deque>
+#include <functional>
+#include <mutex>
+#include <thread>
+
+namespace leveldb_demo {
+using namespace leveldb;
+using detloom::VirtualDisk;
+
+// This workload opens immutable tables and sequential recovery inputs.
+// Keep an open reader valid even after its pathname is unlinked.
+class Reader final : public SequentialFile, public RandomAccessFile {
+    std::string bytes_;
+    size_t pos_ = 0;
+public:
+    explicit Reader(std::string bytes) : bytes_(std::move(bytes)) {}
+    Status Read(uint64_t offset, size_t n, Slice* out, char* scratch) const override {
+        const auto start = static_cast<size_t>(std::min<uint64_t>(offset, bytes_.size()));
+        const auto count = std::min(n, bytes_.size() - start);
+        if (count) std::memcpy(scratch, bytes_.data() + start, count);
+        *out = Slice(scratch, count);
+        return Status::OK();
+    }
+    Status Read(size_t n, Slice* out, char* scratch) override {
+        auto s = Read(pos_, n, out, scratch);
+        pos_ += out->size();
+        return s;
+    }
+    Status Skip(uint64_t n) override {
+        pos_ += static_cast<size_t>(std::min<uint64_t>(n, bytes_.size() - pos_));
+        return Status::OK();
+    }
+};
+
+class DiskEnv final : public EnvWrapper {
+    VirtualDisk& disk_;
+    std::mutex io_;
+    bool locked_ = false;
+    std::mutex queue_mutex_;
+    std::condition_variable changed_;
+    std::deque<std::function<void()>> queue_;
+    bool running_ = false;
+    bool stopping_ = false;
+    std::thread worker_;
+
+    void work() {
+        std::unique_lock lock(queue_mutex_);
+        for (;;) {
+            changed_.wait(lock, [&] { return stopping_ || !queue_.empty(); });
+            if (queue_.empty()) return;
+            running_ = true;
+            auto job = std::move(queue_.front());
+            queue_.pop_front();
+            lock.unlock();
+            job();
+            lock.lock();
+            running_ = false;
+            changed_.notify_all();
+        }
+    }
+
+    class Writer final : public WritableFile {
+        DiskEnv& env_;
+        std::string path_;
+    public:
+        Writer(DiskEnv& env, std::string path) : env_(env), path_(std::move(path)) {}
+        Status Append(const Slice& data) override {
+            std::lock_guard lock(env_.io_);
+            if (!env_.disk_.append_sync(path_, data.ToString())) return Status::IOError(path_);
+            env_.observe("append", path_, env_.disk_);
+            return Status::OK();
+        }
+        Status Flush() override { return Status::OK(); }
+        Status Close() override { return Status::OK(); }
+        Status Sync() override {
+            std::lock_guard lock(env_.io_);
+            if (env_.omit_wal_sync && path_.ends_with(".log")) return Status::OK();
+            if (!env_.disk_.fsync_sync(path_)) return Status::IOError(path_);
+            env_.observe("sync", path_, env_.disk_);
+            return Status::OK();
+        }
+    };
+
+    template<class T>
+    Status reader(const std::string& path, T** out) {
+        std::lock_guard lock(io_);
+        *out = nullptr;
+        auto bytes = disk_.read_file_sync(path);
+        if (!bytes) return Status::NotFound(path);
+        *out = new Reader(std::move(*bytes));
+        return Status::OK();
+    }
+    Status writer(const std::string& path, WritableFile** out, bool append) {
+        std::lock_guard lock(io_);
+        *out = nullptr;
+        if ((!append || !disk_.exists(path)) && !disk_.write_file_sync(path, {}))
+            return Status::IOError(path);
+        *out = new Writer(*this, path);
+        return Status::OK();
+    }
+
+public:
+    // Configure only while idle. Observers run under the disk lock.
+    bool omit_wal_sync = false;
+    std::function<void(std::string_view, const std::string&, const VirtualDisk&)> observe =
+        [](auto, const auto&, const auto&) {};
+
+    explicit DiskEnv(VirtualDisk& disk) : EnvWrapper(Env::Default()), disk_(disk),
+        worker_([this] { work(); }) {}
+    ~DiskEnv() override {
+        drain();
+        {
+            std::lock_guard lock(queue_mutex_);
+            stopping_ = true;
+        }
+        changed_.notify_all();
+        worker_.join();
+    }
+    void Schedule(void (*fn)(void*), void* arg) override {
+        std::lock_guard lock(queue_mutex_);
+        queue_.emplace_back([fn, arg] { fn(arg); });
+        changed_.notify_all();
+    }
+    void drain() {
+        std::unique_lock lock(queue_mutex_);
+        changed_.wait(lock, [&] { return queue_.empty() && !running_; });
+    }
+    VirtualDisk snapshot() {
+        drain();
+        std::lock_guard lock(io_);
+        return disk_;
+    }
+    Status NewSequentialFile(const std::string& p, SequentialFile** out) override {
+        return reader(p, out);
+    }
+    Status NewRandomAccessFile(const std::string& p, RandomAccessFile** out) override {
+        return reader(p, out);
+    }
+    Status NewWritableFile(const std::string& p, WritableFile** out) override {
+        return writer(p, out, false);
+    }
+    Status NewAppendableFile(const std::string& p, WritableFile** out) override {
+        return writer(p, out, true);
+    }
+    bool FileExists(const std::string& p) override {
+        std::lock_guard lock(io_);
+        return disk_.exists(p);
+    }
+    Status GetChildren(const std::string& dir, std::vector<std::string>* out) override {
+        std::lock_guard lock(io_);
+        out->clear();
+        for (const auto& p : disk_.list_files())
+            if (p.starts_with(dir + "/")) out->push_back(p.substr(dir.size() + 1));
+        return Status::OK();
+    }
+    Status GetFileSize(const std::string& p, uint64_t* size) override {
+        std::lock_guard lock(io_);
+        auto bytes = disk_.read_file_sync(p);
+        if (!bytes) return Status::NotFound(p);
+        *size = bytes->size();
+        return Status::OK();
+    }
+    Status RenameFile(const std::string& from, const std::string& to) override {
+        std::lock_guard lock(io_);
+        // Durable atomic metadata model. Never flush unrelated dirty WALs.
+        if (!disk_.rename_file_sync(from, to) || !disk_.fsync_sync(to) ||
+            !disk_.fsync_sync(from)) return Status::IOError(to);
+        observe("rename", to, disk_);
+        return Status::OK();
+    }
+    Status RemoveFile(const std::string& p) override {
+        std::lock_guard lock(io_);
+        if (!disk_.exists(p)) return Status::NotFound(p);
+        if (!disk_.remove_file_sync(p) || !disk_.fsync_sync(p)) return Status::IOError(p);
+        return Status::OK();
+    }
+    Status CreateDir(const std::string&) override { return Status::OK(); }
+    Status RemoveDir(const std::string&) override { return Status::OK(); }
+    Status NewLogger(const std::string&, Logger** out) override {
+        *out = nullptr;
+        return Status::NotSupported("logging disabled");
+    }
+    Status LockFile(const std::string& p, FileLock** out) override {
+        std::lock_guard lock(io_);
+        *out = nullptr;
+        if (locked_) return Status::IOError(p);
+        locked_ = true;
+        *out = new FileLock;
+        return Status::OK();
+    }
+    Status UnlockFile(FileLock* token) override {
+        std::lock_guard lock(io_);
+        delete token;
+        locked_ = false;
+        return Status::OK();
+    }
+};
+} // namespace leveldb_demo

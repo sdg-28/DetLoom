@@ -157,3 +157,29 @@ jobs:
       - name: Check the NuRaft adapter and CLI verdicts
         shell: bash
         run: ctest --test-dir build-nuraft -C ${{ matrix.build_type }} -R '^detloom_nuraft_' --no-tests=error --timeout 120 --output-on-failure
+
+  leveldb-recovery:
+    name: LevelDB recovery (${{ matrix.os }}, ${{ matrix.config }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            config: Release
+            sanitizers: "OFF"
+          - os: ubuntu-latest
+            config: RelWithDebInfo
+            sanitizers: "ON"
+          - os: windows-latest
+            config: Release
+            sanitizers: "OFF"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build LevelDB and the recovery harness
+        shell: bash
+        run: |
+          cmake -S . -B build-leveldb -DCMAKE_BUILD_TYPE=${{ matrix.config }} -DDETLOOM_WERROR=ON -DDETLOOM_SANITIZERS=${{ matrix.sanitizers }} -DDETLOOM_BUILD_LEVELDB_SHOWCASE=ON
+          cmake --build build-leveldb --config ${{ matrix.config }} --target leveldb_recovery --parallel
+      - name: Verify crash recovery and the missing-sync control
+        run: ctest --test-dir build-leveldb -C ${{ matrix.config }} -R '^detloom_leveldb_' --no-tests=error --output-on-failure

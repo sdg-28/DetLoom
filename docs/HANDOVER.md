@@ -139,8 +139,10 @@ ctest --test-dir build-nuraft -R detloom_nuraft_showcase --output-on-failure
 - Re-run clean Release builds (`-DDETLOOM_WERROR=ON`) and full CTest (core + `detloom_nuraft_showcase`) after the 2026-12-23 P1/P2 review hardening edits (not yet compiled/executed since local shell execution was unavailable during the edit pass).
 - Verify whether `nuraft_dst_showcase` Seed 10 trace fingerprint (`0x898d3339f34f7a4f`) changes after adding `fsync_sync(tmp)` and crash-time `inflight_rpcs` cleanup; if so, refresh the exact fingerprint line in `README.md` and `docs/CASE_STUDY_NURAFT.md`.
 
-## LevelDB integration boundary
+## LevelDB recovery milestone
 
-Start with serialized foreground operations and replayable disk snapshots. [DBImpl](https://github.com/google/leveldb/blob/main/db/db_impl.cc) can wait for background work in MakeRoomForWrite, manual compaction and shutdown. A condition wait releases the mutex but blocks the only scheduler thread. Running Schedule callbacks inline can also reenter a locked mutex.
+See the [build commands and recovery contract](../README.md#leveldb-crash-recovery). The opt-in target pins LevelDB 1.23. [DBImpl](https://github.com/google/leveldb/blob/99b3c03b3284f5886f9ef9a4ef703d57373e61be/db/db_impl.cc) waits for background work in MakeRoomForWrite, manual compaction and shutdown. The adapter runs Schedule callbacks on a separate FIFO worker. Running them inline risks mutex reentry. Dispatching them on a blocked simulation thread prevents progress.
 
-For the first experiment, use a dedicated worker with a serialized task queue and synchronized disk access, drain it between foreground operations, and exclude concurrent writers. Capture immutable crash images at WAL, MANIFEST, SSTable, rename and sync boundaries, including during compaction. Reopen a separate disk from each image without flushing the live database into that image. Check acknowledged synchronous batches for survival and atomicity across repeated crashes. Gate progress on a bounded test forcing memtable rotation, CompactRange and shutdown. Worker timing and lock contention are outside deterministic replay claims.
+The 60-second CTest exercises WAL tears, an omitted sync, table rewrites, manifest updates and CURRENT replacement. Images copy VirtualDisk data and RNG state but share scheduler and trace references. Keep the owning Sim alive and run recoveries serially after draining the source worker. The current test uses fresh DB objects and disables create_if_missing on every recovery.
+
+Further work includes modeling directory durability independently, exercising overwrite/delete histories, and exporting replayable disk images. Thread-level deterministic scheduling remains outside this milestone.

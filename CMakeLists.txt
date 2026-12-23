@@ -10,6 +10,7 @@ include(CMakePackageConfigHelpers)
 
 option(DETLOOM_BUILD_TESTS "Build DetLoom unit tests" ON)
 option(DETLOOM_BUILD_EXAMPLES "Build DetLoom example demos" ON)
+option(DETLOOM_BUILD_LEVELDB_SHOWCASE "Build the Google LevelDB crash recovery showcase" OFF)
 option(DETLOOM_BUILD_NURAFT_SHOWCASE "Build real-world eBay/NuRaft DST bug-reproduction showcase (fetches upstream eBay/NuRaft)" OFF)
 option(DETLOOM_WERROR "Treat compiler warnings as errors" OFF)
 option(DETLOOM_SANITIZERS "Enable AddressSanitizer and UndefinedBehaviorSanitizer (GCC/Clang)" OFF)
@@ -105,6 +106,10 @@ if(DETLOOM_BUILD_EXAMPLES)
             -DWAL=$<TARGET_FILE:replicated_kv_demo>
             -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/check_cli.cmake)
     endif()
+endif()
+
+if(DETLOOM_BUILD_LEVELDB_SHOWCASE)
+    add_subdirectory(showcase/leveldb)
 endif()
 
 if(DETLOOM_BUILD_NURAFT_SHOWCASE)
