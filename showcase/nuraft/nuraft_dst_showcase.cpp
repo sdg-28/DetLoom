@@ -1,13 +1,14 @@
 #include "nuraft_detloom_adapter.hpp"
 
 #include <charconv>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <iomanip>
 #include <iostream>
-#include <memory>
 #include <limits>
+#include <memory>
 #include <optional>
 #include <sstream>
 #include <string>
@@ -20,12 +21,16 @@ using namespace detloom_nuraft;
 namespace {
 
 struct ShowcaseOptions {
-    std::string mode = "chaos"; // "chaos" | "replay" | "missing-fsync"
+    std::string mode = "chaos"; // "chaos" | "replay" | "missing-fsync" | "snapshot-chaos"
     uint64_t seed_start = 1;
     uint64_t num_seeds = 40;
     size_t threads = 1;
     int32_t nodes = 5;
     int32_t max_append_size = 1;
+    int32_t snapshot_distance = 0;
+    bool snapshot_distance_set = false;
+    double disk_io_error_rate = 0.0;
+    double disk_enospc_rate = 0.0;
     int64_t duration_ms = 8000;
     bool shrink = true;
     bool expect_bug = false;
@@ -37,16 +42,19 @@ void print_usage(const char* prog) {
     std::cout
         << "DetLoom Real-World Showcase: Unmodified eBay/NuRaft Deterministic Simulation\n\n"
         << "Usage: " << prog << " [options]\n"
-        << "  --mode <chaos|replay|missing-fsync>  Execution mode (default: chaos)\n"
+        << "  --mode <chaos|replay|missing-fsync|snapshot-chaos>  Execution mode (default: chaos)\n"
         << "  --seed <N>                           Starting seed / replay seed (default: 1)\n"
-        << "  --seeds <N>                          Number of seeds in chaos mode (default: 40)\n"
+        << "  --seeds <N>                          Number of seeds in campaign (default: 40)\n"
         << "  --threads <N>                        Worker threads for campaign (default: 1)\n"
         << "  --nodes <N>                          Cluster size (default: 5)\n"
         << "  --max-append-size <N>                NuRaft max_append_size (default: 1)\n"
+        << "  --snapshot-distance <N>              Snapshot interval in logs (0=off, default 10 in snapshot-chaos)\n"
+        << "  --disk-io-error-rate <0..1>          VirtualDisk EIO injection rate (default: 0)\n"
+        << "  --disk-enospc-rate <0..1>            VirtualDisk ENOSPC injection rate (default: 0)\n"
         << "  --duration-ms <N>                    Virtual simulation horizon ms (default: 8000)\n"
         << "  --no-shrink                          Skip ddmin fault schedule shrinking\n"
         << "  --trace-out <path.jsonl>             Export minimized failing trace to JSONL\n"
-        << "  --expect-bug                         Exit 0 if RaftStateMachineSafety is reproduced\n"
+        << "  --expect-bug                         Exit 0 if a Raft safety violation is reproduced\n"
         << "  --verbose                            Print NuRaft INFO/WARN logs to stderr\n"
         << "  -h, --help                           Show this help\n";
 }
@@ -65,6 +73,18 @@ bool parse_int_strict(std::string_view sv, T& out) {
     return true;
 }
 
+bool parse_rate_strict(std::string_view sv, double& out) {
+    if (sv.empty()) return false;
+    std::string s(sv);
+    char* end = nullptr;
+    const double v = std::strtod(s.c_str(), &end);
+    if (!end || end != s.c_str() + s.size() || !std::isfinite(v) || v < 0.0 || v > 1.0) {
+        return false;
+    }
+    out = v;
+    return true;
+}
+
 bool parse_args(int argc, char** argv, ShowcaseOptions& opt) {
     for (int i = 1; i < argc; ++i) {
         std::string_view arg(argv[i]);
@@ -78,9 +98,9 @@ bool parse_args(int argc, char** argv, ShowcaseOptions& opt) {
             print_usage(argv[0]);
             std::exit(0);
         } else if (arg == "--mode" && next_val(val)) {
-            if (val != "chaos" && val != "replay" && val != "missing-fsync") {
+            if (val != "chaos" && val != "replay" && val != "missing-fsync" && val != "snapshot-chaos") {
                 std::cerr << "Invalid --mode: " << val
-                          << " (expected chaos, replay, or missing-fsync)\n";
+                          << " (expected chaos, replay, missing-fsync, or snapshot-chaos)\n";
                 return false;
             }
             opt.mode = std::string(val);
@@ -111,6 +131,22 @@ bool parse_args(int argc, char** argv, ShowcaseOptions& opt) {
                 std::cerr << "Invalid --max-append-size value (must be >= 1): " << val << "\n";
                 return false;
             }
+        } else if (arg == "--snapshot-distance" && next_val(val)) {
+            if (!parse_int_strict(val, opt.snapshot_distance) || opt.snapshot_distance < 0) {
+                std::cerr << "Invalid --snapshot-distance value (must be >= 0): " << val << "\n";
+                return false;
+            }
+            opt.snapshot_distance_set = true;
+        } else if (arg == "--disk-io-error-rate" && next_val(val)) {
+            if (!parse_rate_strict(val, opt.disk_io_error_rate)) {
+                std::cerr << "Invalid --disk-io-error-rate value (must be in [0, 1]): " << val << "\n";
+                return false;
+            }
+        } else if (arg == "--disk-enospc-rate" && next_val(val)) {
+            if (!parse_rate_strict(val, opt.disk_enospc_rate)) {
+                std::cerr << "Invalid --disk-enospc-rate value (must be in [0, 1]): " << val << "\n";
+                return false;
+            }
         } else if (arg == "--duration-ms" && next_val(val)) {
             if (!parse_int_strict(val, opt.duration_ms) || opt.duration_ms < 1) {
                 std::cerr << "Invalid --duration-ms value (must be >= 1): " << val << "\n";
@@ -133,6 +169,9 @@ bool parse_args(int argc, char** argv, ShowcaseOptions& opt) {
             return false;
         }
     }
+    if (opt.mode == "snapshot-chaos" && !opt.snapshot_distance_set) {
+        opt.snapshot_distance = 10;
+    }
     if (opt.num_seeds - 1 > std::numeric_limits<uint64_t>::max() - opt.seed_start ||
         opt.num_seeds > std::vector<uint64_t>{}.max_size() ||
         opt.duration_ms > std::numeric_limits<int64_t>::max() / 1'000'000 ||
@@ -144,7 +183,10 @@ bool parse_args(int argc, char** argv, ShowcaseOptions& opt) {
 }
 
 bool expected_failure(std::string_view reason) {
-    return reason.starts_with("RaftStateMachineSafety:");
+    return reason.starts_with("RaftStateMachineSafety:") ||
+           reason.starts_with("RaftSnapshotSafety:") ||
+           reason.starts_with("RaftElectionSafety:") ||
+           reason.starts_with("NuRaftFatalExit:");
 }
 
 Task client_workload_driver(HostContext& ctx, std::shared_ptr<ClusterEnv> env) {
@@ -170,7 +212,12 @@ Task client_workload_driver(HostContext& ctx, std::shared_ptr<ClusterEnv> env) {
 
             std::vector<nuraft::ptr<nuraft::buffer>> batch;
             batch.push_back(buf);
-            auto res = srv->append_entries(batch);
+            nuraft::ptr<nuraft::cmd_result<nuraft::ptr<nuraft::buffer>>> res;
+            try {
+                res = srv->append_entries(batch);
+            } catch (const NuRaftSystemExitException&) {
+                co_return;
+            }
             ++env->total_client_writes_submitted;
             ++write_seq;
 
@@ -193,7 +240,7 @@ Task client_workload_driver(HostContext& ctx, std::shared_ptr<ClusterEnv> env) {
 }
 
 FaultSchedule build_chaos_schedule(uint64_t seed, int32_t num_nodes,
-                                   int64_t duration_ms, bool missing_fsync_mode) {
+                                   int64_t duration_ms, const std::string& mode) {
     Rng rng(seed ^ 0x9E3779B97F4A7C15ULL);
     std::vector<std::string> hosts;
     for (int32_t i = 1; i <= num_nodes; ++i) {
@@ -201,7 +248,7 @@ FaultSchedule build_chaos_schedule(uint64_t seed, int32_t num_nodes,
     }
 
     if (duration_ms <= 221) return {};
-    if (missing_fsync_mode) {
+    if (mode == "missing-fsync") {
         ChaosConfig chaos;
         chaos.start_after = Duration::milliseconds(220);
         chaos.horizon = Duration::milliseconds(duration_ms - std::min<int64_t>(500, (duration_ms - 220) / 2));
@@ -214,6 +261,70 @@ FaultSchedule build_chaos_schedule(uint64_t seed, int32_t num_nodes,
         chaos.min_restart_delay = Duration::milliseconds(60);
         chaos.max_restart_delay = Duration::milliseconds(180);
         return generate_fault_schedule(rng, hosts, chaos);
+    }
+    if (mode == "snapshot-chaos") {
+        auto join_csv = [](const std::vector<std::string>& v, size_t b, size_t e) {
+            std::string out;
+            for (size_t i = b; i < e; ++i) {
+                if (i > b) out.push_back(',');
+                out.append(v[i]);
+            }
+            return out;
+        };
+        FaultSchedule sched;
+        int64_t t_ms = 350;
+        const int64_t end_ms = duration_ms - std::min<int64_t>(900, (duration_ms - 220) / 2);
+        while (t_ms < end_ms) {
+            const TimePoint at = TimePoint::epoch() + Duration::milliseconds(t_ms);
+            const uint64_t roll = rng.range_u64(0, 99);
+            if (roll < 45) {
+                // Long minority isolation so majority compacts logs and forces install_snapshot on heal.
+                std::vector<std::string> shuffled = hosts;
+                for (size_t i = shuffled.size(); i > 1; --i) {
+                    const size_t j = static_cast<size_t>(rng.range_u64(0, i - 1));
+                    std::swap(shuffled[i - 1], shuffled[j]);
+                }
+                const size_t cut = static_cast<size_t>(
+                    rng.range_u64(1, std::max<size_t>(1, (shuffled.size() - 1) / 2)));
+                const int64_t flags = rng.chance(0.25) ? 1 : 0;
+                sched.events.push_back(FaultEvent{
+                    at, FaultAction::PartitionGroup,
+                    join_csv(shuffled, 0, cut), join_csv(shuffled, cut, shuffled.size()), flags
+                });
+                const int64_t hold_ms = static_cast<int64_t>(rng.range_u64(650, 1150));
+                if (t_ms + hold_ms < end_ms) {
+                    sched.events.push_back(FaultEvent{
+                        TimePoint::epoch() + Duration::milliseconds(t_ms + hold_ms),
+                        FaultAction::HealAll, "*", "*", 0
+                    });
+                }
+                t_ms += hold_ms + static_cast<int64_t>(rng.range_u64(350, 600));
+            } else if (roll < 85) {
+                // Long node crash + restart to force snapshot catch-up across disk reload.
+                const std::string victim = hosts[static_cast<size_t>(rng.range_u64(0, hosts.size() - 1))];
+                const int64_t down_ms = static_cast<int64_t>(rng.range_u64(700, 1200));
+                sched.events.push_back(FaultEvent{at, FaultAction::CrashHost, victim, {}, 0});
+                sched.events.push_back(FaultEvent{
+                    TimePoint::epoch() + Duration::milliseconds(std::min(duration_ms - 1, t_ms + down_ms)),
+                    FaultAction::RestartHost, victim, {}, 0
+                });
+                t_ms += static_cast<int64_t>(rng.range_u64(450, 800));
+            } else {
+                // Mid-transfer gray pause.
+                const std::string victim = hosts[static_cast<size_t>(rng.range_u64(0, hosts.size() - 1))];
+                const int64_t dur = static_cast<int64_t>(rng.range_u64(200, 450));
+                sched.events.push_back(FaultEvent{
+                    at, FaultAction::PauseHost, victim, {}, std::min(dur, duration_ms - t_ms - 1) * 1'000'000LL
+                });
+                t_ms += static_cast<int64_t>(rng.range_u64(300, 550));
+            }
+        }
+        sched.events.push_back(FaultEvent{
+            TimePoint::epoch() + Duration::milliseconds(end_ms),
+            FaultAction::HealAll, "*", "*", 0
+        });
+        sched.sort();
+        return sched;
     }
 
     // Jepsen-style shifting quorum/group network partition nemesis using DetLoom's atomic
@@ -312,6 +423,8 @@ std::shared_ptr<ClusterEnv> setup_nuraft_scenario(Sim& sim,
     DiskFaultConfig disk_cfg;
     disk_cfg.torn_write_rate = durable_fsync ? 0.0 : 0.50;
     disk_cfg.crash_reorder_rate = durable_fsync ? 0.0 : 0.50;
+    disk_cfg.io_error_rate = opt.disk_io_error_rate;
+    disk_cfg.enospc_rate = opt.disk_enospc_rate;
     sim.set_disk_fault_config(disk_cfg);
 
     auto env = std::make_shared<ClusterEnv>(sim);
@@ -324,6 +437,8 @@ std::shared_ptr<ClusterEnv> setup_nuraft_scenario(Sim& sim,
     NuRaftClusterConfig cluster_cfg;
     cluster_cfg.num_nodes = opt.nodes;
     cluster_cfg.max_append_size = opt.max_append_size;
+    cluster_cfg.snapshot_distance = opt.snapshot_distance;
+    cluster_cfg.reserved_log_items = (opt.snapshot_distance > 0) ? 4 : 100000;
     cluster_cfg.durable_fsync = durable_fsync;
     cluster_cfg.verbose = opt.verbose;
 
@@ -339,18 +454,29 @@ std::shared_ptr<ClusterEnv> setup_nuraft_scenario(Sim& sim,
 
     sim.expect_sometimes("nuraft_leader_elected");
     sim.expect_sometimes("nuraft_app_commit");
+    if (opt.mode == "snapshot-chaos" && opt.snapshot_distance > 0) {
+        sim.expect_sometimes("nuraft_snapshot_created");
+        sim.expect_sometimes("nuraft_snapshot_applied");
+    }
 
     sim.add_invariant("AdapterError", [env](const Sim&) { return env->storage_errors.adapter_error; });
+    sim.add_invariant("NuRaftFatalExit", [env](const Sim&) { return env->storage_errors.fatal_exit; });
     sim.add_invariant("RaftElectionSafety", [env](const Sim&) -> std::optional<std::string> {
         return env->election_violation;
     });
     sim.add_invariant("RaftStateMachineSafety", [env](const Sim&) -> std::optional<std::string> {
         return env->safety_violation;
     });
+    sim.add_invariant("RaftSnapshotSafety", [env](const Sim&) -> std::optional<std::string> {
+        return env->snapshot_violation;
+    });
 
-    sim.add_final_invariant("Workload", [env](Sim& run) -> std::optional<std::string> {
-        if (env->storage_errors.disk_fault) run.mark_inconclusive(*env->storage_errors.disk_fault);
-        else if (!env->total_commits) run.mark_inconclusive("no application commits");
+    const bool expect_disk_faults = (opt.disk_io_error_rate > 0.0 || opt.disk_enospc_rate > 0.0);
+    sim.add_final_invariant("Workload", [env, expect_disk_faults](Sim& run) -> std::optional<std::string> {
+        if (!expect_disk_faults && env->storage_errors.disk_fault)
+            run.mark_inconclusive(*env->storage_errors.disk_fault);
+        else if (!env->total_commits)
+            run.mark_inconclusive("no application commits");
         return std::nullopt;
     });
     schedule.apply(sim);
@@ -374,7 +500,7 @@ int main(int argc, char** argv) {
 
     if (opt.mode == "replay") {
         const FaultSchedule sched =
-            build_chaos_schedule(opt.seed_start, opt.nodes, opt.duration_ms, false);
+            build_chaos_schedule(opt.seed_start, opt.nodes, opt.duration_ms, "chaos");
 
         Sim sim1(opt.seed_start, /*record_trace_events=*/!opt.trace_out.empty());
         auto env1 = setup_nuraft_scenario(sim1, opt, sched);
@@ -393,6 +519,10 @@ int main(int argc, char** argv) {
         std::cout << "  Elections: " << env1->leader_elections
                   << " | Writes submitted: " << env1->total_client_writes_submitted
                   << " | App commits: " << env1->total_commits << "\n";
+        if (opt.snapshot_distance > 0) {
+            std::cout << "  Snapshots created: " << env1->total_snapshots_created
+                      << " | applied: " << env1->total_snapshots_applied << "\n";
+        }
         std::cout << "  Determinism check: fp1=0x" << std::hex << fp1
                   << " fp2=0x" << fp2 << std::dec
                   << (matched ? " [REPLAY MATCH]" : " [MISMATCH!]") << "\n";
@@ -420,11 +550,18 @@ int main(int argc, char** argv) {
         return sim1.violation().has_value() ? 1 : 0;
     }
 
-    // Chaos / missing-fsync multi-seed campaign.
+    // Chaos / missing-fsync / snapshot-chaos multi-seed campaign.
     std::cout << "=== DetLoom Real-World DST Showcase: Unmodified eBay/NuRaft ===\n"
               << "  Mode: " << opt.mode << " | Nodes: " << opt.nodes
-              << " | max_append_size: " << opt.max_append_size
-              << " | Seeds: " << opt.seed_start << ".." << (opt.seed_start + opt.num_seeds - 1)
+              << " | max_append_size: " << opt.max_append_size;
+    if (opt.snapshot_distance > 0) {
+        std::cout << " | snapshot_distance: " << opt.snapshot_distance;
+    }
+    if (opt.disk_io_error_rate > 0.0 || opt.disk_enospc_rate > 0.0) {
+        std::cout << " | disk_eio: " << opt.disk_io_error_rate
+                  << " | disk_enospc: " << opt.disk_enospc_rate;
+    }
+    std::cout << " | Seeds: " << opt.seed_start << ".." << (opt.seed_start + opt.num_seeds - 1)
               << " | Threads: " << opt.threads << "\n";
 
     CampaignConfig camp;
@@ -436,7 +573,7 @@ int main(int argc, char** argv) {
 
     CampaignResult summary = run_campaign(camp, [&](Sim& sim) {
         const FaultSchedule sched =
-            build_chaos_schedule(sim.seed(), opt.nodes, opt.duration_ms, missing_fsync_mode);
+            build_chaos_schedule(sim.seed(), opt.nodes, opt.duration_ms, opt.mode);
         (void)setup_nuraft_scenario(sim, opt, sched);
     });
 
@@ -446,6 +583,14 @@ int main(int argc, char** argv) {
         std::cout << ", " << summary.inconclusive_seeds.size() << " inconclusive";
     }
     std::cout << "\n";
+    if (opt.snapshot_distance > 0) {
+        auto created_it = summary.coverage_counts.find("nuraft_snapshot_created");
+        auto applied_it = summary.coverage_counts.find("nuraft_snapshot_applied");
+        std::cout << "  Snapshots created: "
+                  << (created_it != summary.coverage_counts.end() ? created_it->second : 0)
+                  << " | applied: "
+                  << (applied_it != summary.coverage_counts.end() ? applied_it->second : 0) << "\n";
+    }
 
     if (!summary.determinism_ok) {
         std::cerr << "Campaign replay mismatch\n";
@@ -470,7 +615,7 @@ int main(int argc, char** argv) {
 
     // Replay the failing seed twice to verify bit-for-bit determinism.
     const FaultSchedule orig_sched =
-        build_chaos_schedule(fail.seed, opt.nodes, opt.duration_ms, missing_fsync_mode);
+        build_chaos_schedule(fail.seed, opt.nodes, opt.duration_ms, opt.mode);
     Sim verify_sim(fail.seed, /*record_trace_events=*/false);
     (void)setup_nuraft_scenario(verify_sim, opt, orig_sched);
     (void)verify_sim.run_and_finalize(horizon);
@@ -488,7 +633,7 @@ int main(int argc, char** argv) {
     }
 
     if (!expected_failure(fail.reason)) {
-        std::cerr << "Unexpected invariant, expected RaftStateMachineSafety\n";
+        std::cerr << "Unexpected invariant: " << fail.reason << "\n";
         return 1;
     }
     auto expected_fp = fail.trace_fingerprint;

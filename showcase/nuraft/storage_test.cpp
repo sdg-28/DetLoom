@@ -62,5 +62,104 @@ int main() {
     disk.set_fault_config(cfg);
     store.append(entry);
     if (errors.adapter_error || errors.disk_fault != "write_file_sync ENOSPC") return 7;
+    if (store.compact(1)) return 8; // ENOSPC must fail compact() without dropping logs
+    if (store.start_index() != 1) return 9;
+
+    // Reset disk faults and test KvStateMachine logical snapshot + atomic reload + ENOSPC handling.
+    cfg.enospc_rate = 0;
+    disk.set_fault_config(cfg);
+    ClusterEnv env(sim);
+    KvStateMachine sender(1, env, host, true, true, []() { return 1ULL; }, [](uint64_t) { return 1ULL; });
+    for (int i = 1; i <= 5; ++i) {
+        const std::string cmd = "k" + std::to_string(i) + "=v" + std::to_string(i);
+        auto b = nuraft::buffer::alloc(cmd.size());
+        std::memcpy(b->data_begin(), cmd.data(), cmd.size());
+        b->pos(0);
+        sender.commit(static_cast<nuraft::ulong>(i), *b);
+    }
+    auto cluster_cfg = nuraft::cs_new<nuraft::cluster_config>();
+    cluster_cfg->get_servers().push_back(nuraft::cs_new<nuraft::srv_config>(1, "n1"));
+    nuraft::snapshot snap(5, 1, cluster_cfg);
+    bool create_ok = false;
+    nuraft::async_result<bool>::handler_type on_done =
+        [&](bool& ok, nuraft::ptr<std::exception>&) { create_ok = ok; };
+    sender.create_snapshot(snap, on_done);
+    if (!create_ok || env.total_snapshots_created != 1) return 10;
+
+    // Reload from atomic snapshot.bin after simulated restart.
+    KvStateMachine restarted(1, env, host, true, true, []() { return 1ULL; }, [](uint64_t) { return 1ULL; });
+    if (!restarted.last_snapshot() || restarted.last_snapshot()->get_last_log_idx() != 5 ||
+        restarted.last_commit_index() != 5 || restarted.kv().size() != 5) {
+        return 11;
+    }
+
+    // Multi-object logical snapshot transfer with duplicate obj_id=1 retry.
+    detloom::VirtualDisk disk2("n2", sim.scheduler(), detloom::Rng(2), sim.trace());
+    auto alive2 = std::make_shared<bool>(true);
+    detloom::HostDisk host2(&disk2, alive2);
+    KvStateMachine receiver(2, env, host2, true, true, []() { return 1ULL; }, [](uint64_t) { return 1ULL; });
+    void* user_ctx = nullptr;
+    nuraft::ulong obj_id = 0;
+    bool is_last = false;
+    int rounds = 0;
+    while (!is_last) {
+        nuraft::ptr<nuraft::buffer> obj_buf;
+        if (restarted.read_logical_snp_obj(snap, user_ctx, obj_id, obj_buf, is_last) != 0) return 12;
+        const bool is_first = (obj_id == 0);
+        const nuraft::ulong cur_id = obj_id;
+        receiver.save_logical_snp_obj(snap, obj_id, *obj_buf, is_first, is_last);
+        if (cur_id == 1) {
+            // Simulate packet drop / duplicate retry of obj_id=1.
+            nuraft::ulong retry_id = cur_id;
+            receiver.save_logical_snp_obj(snap, retry_id, *obj_buf, false, is_last);
+            if (retry_id != cur_id + 1) return 13;
+        }
+        ++rounds;
+        if (rounds > 10) return 14;
+    }
+    if (rounds < 3 || !receiver.apply_snapshot(snap)) return 15;
+    if (env.total_snapshots_applied != 1 || env.snapshot_violation.has_value() ||
+        receiver.kv() != restarted.kv()) {
+        return 16;
+    }
+
+    // Corrupted snapshot.bin must be rejected cleanly on restart.
+    auto snap_raw = host2.read_file_sync("snapshot.bin");
+    if (!snap_raw || snap_raw->size() < 20) return 17;
+    auto bad_snap = *snap_raw;
+    bad_snap.back() ^= 1;
+    if (!host2.write_file_sync("snapshot.bin", bad_snap)) return 18;
+    KvStateMachine bad_reload(2, env, host2, true, true, []() { return 1ULL; }, [](uint64_t) { return 1ULL; });
+    if (bad_reload.last_snapshot() != nullptr || bad_reload.last_commit_index() != 0) return 19;
+
+    // ENOSPC during create_snapshot must return ok=false and preserve prior last_snapshot().
+    cfg.enospc_rate = 1;
+    disk.set_fault_config(cfg);
+    nuraft::snapshot snap2(6, 1, cluster_cfg);
+    create_ok = true;
+    restarted.create_snapshot(snap2, on_done);
+    if (create_ok || !restarted.last_snapshot() ||
+        restarted.last_snapshot()->get_last_log_idx() != 5) {
+        return 20;
+    }
+
+    // VirtualDiskStateMgr::system_exit() must throw NuRaftSystemExitException (bypassing ::exit(-1))
+    // and populate StorageErrors::fatal_exit with the decoded NuRaft error message.
+    cfg.enospc_rate = 0;
+    disk.set_fault_config(cfg);
+    StorageErrors exit_errors;
+    std::vector<std::pair<int32_t, std::string>> members = {{1, "n1"}};
+    VirtualDiskStateMgr smgr(1, members, host, true, exit_errors);
+    bool trapped = false;
+    try {
+        smgr.system_exit(nuraft::raft_err::N8_peer_last_log_idx_too_large);
+    } catch (const NuRaftSystemExitException& ex) {
+        trapped = (ex.node_id == 1 && ex.exit_code == nuraft::raft_err::N8_peer_last_log_idx_too_large);
+    }
+    if (!trapped || !smgr.aborted() || !exit_errors.fatal_exit ||
+        exit_errors.fatal_exit->find("Peer's lastLogIndex is too large") == std::string::npos ||
+        exit_errors.adapter_error.has_value()) {
+        return 21;
+    }
     return 0;
 }

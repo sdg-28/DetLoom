@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <cstring>
 #include <iostream>
+#include <iterator>
 #include <limits>
 #include <map>
 #include <memory>
@@ -102,6 +103,11 @@ public:
     }
 };
 
+struct NuRaftSystemExitException {
+    int32_t node_id = 0;
+    int exit_code = 0;
+};
+
 // Single-threaded deterministic global_mgr passed via nuraft::context::custom_global_mgr_.
 // Replaces NuRaft's background commit/append OS threads with DetLoom host-scheduled events.
 class DetLoomGlobalMgr : public nuraft::global_mgr {
@@ -138,7 +144,11 @@ public:
             auto sit = slots_.find(server.get());
             if (sit == slots_.end() || sit->second.closed) return;
             sit->second.append_queued = false;
-            static_cast<SimRaftServer*>(server.get())->exec_append();
+            try {
+                static_cast<SimRaftServer*>(server.get())->exec_append();
+            } catch (const NuRaftSystemExitException&) {
+                // Recorded in StorageErrors::fatal_exit; Sim stops on NuRaftFatalExit invariant.
+            }
         });
     }
 
@@ -154,7 +164,11 @@ public:
             auto sit = slots_.find(server.get());
             if (sit == slots_.end() || sit->second.closed) return;
             sit->second.commit_queued = false;
-            static_cast<SimRaftServer*>(server.get())->exec_commit();
+            try {
+                static_cast<SimRaftServer*>(server.get())->exec_commit();
+            } catch (const NuRaftSystemExitException&) {
+                // Recorded in StorageErrors::fatal_exit; Sim stops on NuRaftFatalExit invariant.
+            }
         });
     }
 
@@ -239,7 +253,11 @@ public:
                 if (task->get_type() == nuraft::timer_task_type::election_timer) {
                     server_->prepare_virtual_election_timeout();
                 }
-                task->execute();
+                try {
+                    task->execute();
+                } catch (const NuRaftSystemExitException&) {
+                    // Recorded in StorageErrors::fatal_exit; Sim stops on NuRaftFatalExit invariant.
+                }
             });
         task_to_seq_[raw] = seq;
         active_events_by_seq_[seq] = ev_id;
@@ -281,6 +299,7 @@ private:
 struct StorageErrors {
     std::optional<std::string> adapter_error;
     std::optional<std::string> disk_fault;
+    std::optional<std::string> fatal_exit;
 };
 
 class FramedStorage {
@@ -352,7 +371,7 @@ protected:
         return std::string(payload);
     }
 
-    void write_file(const std::string& path, const std::string& bytes, bool durable) {
+    bool write_file(const std::string& path, const std::string& bytes, bool durable) {
         std::string framed;
         framed.reserve(16 + bytes.size());
         append_u64(framed, static_cast<uint64_t>(bytes.size()));
@@ -360,14 +379,15 @@ protected:
         framed.append(bytes);
         if (durable) {
             const std::string tmp = path == "raft_log.bin" ? "raft_log.tmp" : path + ".tmp";
-            if (!check(disk_.write_file_sync(tmp, framed), "write_file_sync")) return;
-            if (!check(disk_.fsync_sync(tmp), "fsync_sync")) return;
-            if (!check(disk_.rename_file_sync(tmp, path), "rename_file_sync")) return;
-            if (!check(disk_.fsync_sync(path), "fsync_sync")) return;
-            if (!check(disk_.fsync_sync(tmp), "fsync_sync")) return; // Flush rename unlink tombstone so .tmp does not resurrect on crash.
+            if (!check(disk_.write_file_sync(tmp, framed), "write_file_sync")) return false;
+            if (!check(disk_.fsync_sync(tmp), "fsync_sync")) return false;
+            if (!check(disk_.rename_file_sync(tmp, path), "rename_file_sync")) return false;
+            if (!check(disk_.fsync_sync(path), "fsync_sync")) return false;
+            if (!check(disk_.fsync_sync(tmp), "fsync_sync")) return false; // Flush rename unlink tombstone so .tmp does not resurrect on crash.
         } else {
-            if (!check(disk_.write_file_sync(path, framed), "write_file_sync")) return;
+            if (!check(disk_.write_file_sync(path, framed), "write_file_sync")) return false;
         }
+        return true;
     }
 };
 
@@ -480,14 +500,26 @@ public:
     bool compact(nuraft::ulong last_log_index) override {
         if (last_log_index < start_idx_) return true;
         const nuraft::ulong new_start = last_log_index + 1;
-        if (new_start >= next_slot()) {
+        const size_t drop_cnt = (new_start >= next_slot())
+            ? logs_.size()
+            : static_cast<size_t>(new_start - start_idx_);
+        std::string blob;
+        append_u64(blob, static_cast<uint64_t>(new_start));
+        append_u64(blob, static_cast<uint64_t>(logs_.size() - drop_cnt));
+        for (size_t i = drop_cnt; i < logs_.size(); ++i) {
+            auto ser = logs_[i]->serialize();
+            append_u64(blob, static_cast<uint64_t>(ser->size()));
+            blob.append(reinterpret_cast<const char*>(ser->data_begin()), ser->size());
+        }
+        if (!write_file(kLogFile, blob, durable_fsync_)) {
+            return false;
+        }
+        if (drop_cnt >= logs_.size()) {
             logs_.clear();
-        } else {
-            const size_t erase_cnt = static_cast<size_t>(new_start - start_idx_);
-            logs_.erase(logs_.begin(), logs_.begin() + static_cast<std::ptrdiff_t>(erase_cnt));
+        } else if (drop_cnt > 0) {
+            logs_.erase(logs_.begin(), logs_.begin() + static_cast<std::ptrdiff_t>(drop_cnt));
         }
         start_idx_ = new_start;
-        persist_to_disk(durable_fsync_);
         return true;
     }
 
@@ -511,7 +543,7 @@ private:
             src->get_term(), buf, src->get_val_type(), 0);
     }
 
-    void persist_to_disk(bool do_fsync) {
+    bool persist_to_disk(bool do_fsync) {
         std::string blob;
         append_u64(blob, static_cast<uint64_t>(start_idx_));
         append_u64(blob, static_cast<uint64_t>(logs_.size()));
@@ -520,7 +552,7 @@ private:
             append_u64(blob, static_cast<uint64_t>(ser->size()));
             blob.append(reinterpret_cast<const char*>(ser->data_begin()), ser->size());
         }
-        write_file(kLogFile, blob, do_fsync);
+        return write_file(kLogFile, blob, do_fsync);
     }
 
     void reload_from_disk() {
@@ -639,10 +671,22 @@ public:
 
     nuraft::int32 server_id() override { return my_id_; }
 
-    void system_exit(const int /*exit_code*/) override {
-        // Record abnormal exit inside simulation instead of aborting the process.
+    void system_exit(const int exit_code) override {
+        // Intercept NuRaft's fatal system_exit() before upstream calls `_sys_exit(-1)` (::exit(-1)),
+        // recording it as a deterministic NuRaftFatalExit invariant violation for replay & ddmin.
         aborted_ = true;
-        errors_.adapter_error = "NuRaft requested system_exit";
+        if (!errors_.fatal_exit) {
+            std::ostringstream oss;
+            oss << "node n" << my_id_ << " invoked system_exit(" << exit_code << ")";
+            if (exit_code <= 0 && exit_code >= nuraft::raft_err::N23_precommit_order_inversion) {
+                const char* msg = nuraft::raft_err_msg[-exit_code];
+                if (msg && *msg) {
+                    oss << ": " << msg;
+                }
+            }
+            errors_.fatal_exit = oss.str();
+        }
+        throw NuRaftSystemExitException{my_id_, exit_code};
     }
 
     bool aborted() const noexcept { return aborted_; }
@@ -699,10 +743,13 @@ struct ClusterEnv {
     StorageErrors storage_errors;
     std::optional<std::string> safety_violation;
     std::optional<std::string> election_violation;
+    std::optional<std::string> snapshot_violation;
     uint64_t total_commits = 0;
     uint64_t total_client_writes_submitted = 0;
     uint64_t total_client_writes_acked = 0;
     uint64_t leader_elections = 0;
+    uint64_t total_snapshots_created = 0;
+    uint64_t total_snapshots_applied = 0;
 
     void record_commit(int32_t node_id, uint64_t log_idx, uint64_t term,
                        const std::string& payload) {
@@ -765,18 +812,85 @@ struct ClusterEnv {
             }
         }
     }
+
+    std::map<std::string, std::string> canonical_kv_at(uint64_t max_log_idx) const {
+        std::map<std::string, std::string> kv;
+        for (const auto& [idx, rec] : canonical_commits) {
+            if (idx > max_log_idx) break;
+            const auto eq = rec.payload.find('=');
+            if (eq != std::string::npos) {
+                kv[rec.payload.substr(0, eq)] = rec.payload.substr(eq + 1);
+            }
+        }
+        return kv;
+    }
+
+    void record_snapshot_created(int32_t node_id, uint64_t log_idx, uint64_t term) {
+        ++total_snapshots_created;
+        sim.mark_reached("nuraft_snapshot_created");
+        sim.trace().record(sim.now(), detloom::TraceKind::Note,
+                           "n" + std::to_string(node_id), {},
+                           "SNAP_CREATE idx=" + std::to_string(log_idx) +
+                               " t=" + std::to_string(term));
+    }
+
+    void record_snapshot_applied(int32_t node_id, uint64_t log_idx, uint64_t term,
+                                 const std::map<std::string, std::string>& kv) {
+        ++total_snapshots_applied;
+        sim.mark_reached("nuraft_snapshot_applied");
+        sim.trace().record(sim.now(), detloom::TraceKind::Note,
+                           "n" + std::to_string(node_id), {},
+                           "SNAP_APPLY idx=" + std::to_string(log_idx) +
+                               " t=" + std::to_string(term) +
+                               " keys=" + std::to_string(kv.size()));
+
+        const auto expected = canonical_kv_at(log_idx);
+        if (kv != expected && !snapshot_violation) {
+            std::ostringstream oss;
+            oss << "Snapshot State Machine Safety violated on n" << node_id
+                << " at log_idx=" << log_idx << " (term " << term << "): got "
+                << kv.size() << " keys, expected " << expected.size() << " keys";
+            for (const auto& [k, v] : expected) {
+                auto it = kv.find(k);
+                if (it == kv.end()) {
+                    oss << " [missing " << k << "=" << v << "]";
+                    break;
+                } else if (it->second != v) {
+                    oss << " [mismatch " << k << ": got '" << it->second
+                        << "', expected '" << v << "']";
+                    break;
+                }
+            }
+            for (const auto& [k, v] : kv) {
+                if (expected.find(k) == expected.end()) {
+                    oss << " [extra " << k << "=" << v << "]";
+                    break;
+                }
+            }
+            snapshot_violation = oss.str();
+        }
+    }
 };
 
 // KV State Machine recording every committed application log into ClusterEnv's Safety Oracle.
-class KvStateMachine : public nuraft::state_machine {
+class KvStateMachine : private FramedStorage, public nuraft::state_machine {
 public:
     KvStateMachine(int32_t node_id, ClusterEnv& env,
+                   detloom::HostDisk disk,
+                   bool durable_fsync,
+                   bool snapshots_enabled,
                    std::function<uint64_t()> current_term_fn,
                    std::function<uint64_t(uint64_t)> term_at_fn)
-        : node_id_(node_id),
+        : FramedStorage(env.storage_errors, std::move(disk), durable_fsync),
+          node_id_(node_id),
           env_(env),
+          snapshots_enabled_(snapshots_enabled),
           current_term_fn_(std::move(current_term_fn)),
-          term_at_fn_(std::move(term_at_fn)) {}
+          term_at_fn_(std::move(term_at_fn)) {
+        if (snapshots_enabled_) {
+            reload_snapshot_from_disk();
+        }
+    }
 
     nuraft::ptr<nuraft::buffer> commit(const nuraft::ulong log_idx,
                                        nuraft::buffer& data) override {
@@ -804,29 +918,258 @@ public:
         return ret;
     }
 
+    int read_logical_snp_obj(nuraft::snapshot& s,
+                             void*& user_snp_ctx,
+                             nuraft::ulong obj_id,
+                             nuraft::ptr<nuraft::buffer>& data_out,
+                             bool& is_last_obj) override {
+        user_snp_ctx = nullptr;
+        if (!snapshots_enabled_) {
+            data_out = nuraft::buffer::alloc(4);
+            is_last_obj = true;
+            return 0;
+        }
+        auto it = snapshots_by_idx_.find(static_cast<uint64_t>(s.get_last_log_idx()));
+        if (it == snapshots_by_idx_.end()) {
+            return -1;
+        }
+        const auto& kv = it->second.kv;
+        std::string chunk;
+        if (obj_id == 0) {
+            append_u64(chunk, static_cast<uint64_t>(kv.size()));
+            append_u64(chunk, static_cast<uint64_t>(s.get_last_log_idx()));
+            is_last_obj = kv.empty();
+        } else {
+            const size_t start = static_cast<size_t>(obj_id - 1) * kEntriesPerSnpObj;
+            if (start >= kv.size()) {
+                return -1;
+            }
+            const size_t end = std::min(kv.size(), start + kEntriesPerSnpObj);
+            append_u64(chunk, static_cast<uint64_t>(end - start));
+            auto kit = kv.begin();
+            std::advance(kit, static_cast<std::ptrdiff_t>(start));
+            for (size_t i = start; i < end; ++i, ++kit) {
+                append_u64(chunk, static_cast<uint64_t>(kit->first.size()));
+                chunk.append(kit->first);
+                append_u64(chunk, static_cast<uint64_t>(kit->second.size()));
+                chunk.append(kit->second);
+            }
+            is_last_obj = (end >= kv.size());
+        }
+        data_out = nuraft::buffer::alloc(chunk.size());
+        if (!chunk.empty()) {
+            std::memcpy(data_out->data_begin(), chunk.data(), chunk.size());
+        }
+        data_out->pos(0);
+        return 0;
+    }
+
+    void save_logical_snp_obj(nuraft::snapshot& s,
+                              nuraft::ulong& obj_id,
+                              nuraft::buffer& data,
+                              bool is_first_obj,
+                              bool is_last_obj) override {
+        if (!snapshots_enabled_) {
+            ++obj_id;
+            return;
+        }
+        std::string_view view(reinterpret_cast<const char*>(data.data_begin()), data.size());
+        size_t pos = 0;
+        const uint64_t idx = static_cast<uint64_t>(s.get_last_log_idx());
+        if (is_first_obj) {
+            uint64_t total_entries = 0;
+            uint64_t snap_idx = 0;
+            if (!read_u64(view, pos, total_entries) || !read_u64(view, pos, snap_idx) ||
+                pos != view.size() || snap_idx != idx || total_entries > 1'000'000ULL) {
+                staging_snps_.erase(idx);
+                return;
+            }
+            StagingSnapshot st;
+            st.expected_entries = static_cast<size_t>(total_entries);
+            st.complete = (total_entries == 0 && is_last_obj);
+            staging_snps_[idx] = std::move(st);
+            ++obj_id;
+            return;
+        }
+        auto it = staging_snps_.find(idx);
+        if (it == staging_snps_.end()) return;
+        uint64_t count = 0;
+        if (!read_u64(view, pos, count) || count > kEntriesPerSnpObj) {
+            staging_snps_.erase(it);
+            return;
+        }
+        for (uint64_t i = 0; i < count; ++i) {
+            uint64_t klen = 0;
+            uint64_t vlen = 0;
+            if (!read_u64(view, pos, klen) || klen > view.size() - pos) {
+                staging_snps_.erase(it);
+                return;
+            }
+            std::string key(view.substr(pos, static_cast<size_t>(klen)));
+            pos += static_cast<size_t>(klen);
+            if (!read_u64(view, pos, vlen) || vlen > view.size() - pos) {
+                staging_snps_.erase(it);
+                return;
+            }
+            std::string val(view.substr(pos, static_cast<size_t>(vlen)));
+            pos += static_cast<size_t>(vlen);
+            it->second.kv[std::move(key)] = std::move(val);
+        }
+        if (pos != view.size()) {
+            staging_snps_.erase(it);
+            return;
+        }
+        if (is_last_obj) {
+            it->second.complete = (it->second.kv.size() == it->second.expected_entries);
+        }
+        ++obj_id;
+    }
+
     bool apply_snapshot(nuraft::snapshot& s) override {
+        if (!snapshots_enabled_) {
+            last_committed_idx_ = s.get_last_log_idx();
+            return true;
+        }
+        const uint64_t idx = static_cast<uint64_t>(s.get_last_log_idx());
+        auto it = staging_snps_.find(idx);
+        if (it == staging_snps_.end() || !it->second.complete) {
+            return false;
+        }
+        auto snap_copy = clone_snapshot(s);
+        if (!snap_copy) return false;
+        if (!persist_snapshot(*snap_copy, it->second.kv)) {
+            return false;
+        }
+        kv_ = std::move(it->second.kv);
+        staging_snps_.erase(it);
         last_committed_idx_ = s.get_last_log_idx();
+        last_snapshot_ = snap_copy;
+        snapshots_by_idx_[idx] = StoredSnapshot{snap_copy, kv_};
+        env_.record_snapshot_applied(node_id_, idx, static_cast<uint64_t>(s.get_last_log_term()), kv_);
         return true;
     }
 
-    nuraft::ptr<nuraft::snapshot> last_snapshot() override { return nullptr; }
+    nuraft::ptr<nuraft::snapshot> last_snapshot() override {
+        if (!snapshots_enabled_ || !last_snapshot_) return nullptr;
+        return clone_snapshot(*last_snapshot_);
+    }
+
     nuraft::ulong last_commit_index() override { return last_committed_idx_; }
-    void create_snapshot(nuraft::snapshot& /*s*/,
+
+    void create_snapshot(nuraft::snapshot& s,
                          nuraft::async_result<bool>::handler_type& when_done) override {
         nuraft::ptr<std::exception> err(nullptr);
-        bool ok = true;
+        if (!snapshots_enabled_) {
+            bool ok = true;
+            when_done(ok, err);
+            return;
+        }
+        auto snap_copy = clone_snapshot(s);
+        bool ok = snap_copy && persist_snapshot(*snap_copy, kv_);
+        if (ok) {
+            const uint64_t idx = static_cast<uint64_t>(s.get_last_log_idx());
+            last_snapshot_ = snap_copy;
+            snapshots_by_idx_[idx] = StoredSnapshot{snap_copy, kv_};
+            env_.record_snapshot_created(node_id_, idx, static_cast<uint64_t>(s.get_last_log_term()));
+        }
         when_done(ok, err);
     }
 
     void set_last_commit_index(nuraft::ulong idx) { last_committed_idx_ = idx; }
+    const std::map<std::string, std::string>& kv() const noexcept { return kv_; }
 
 private:
+    static constexpr const char* kSnapshotFile = "snapshot.bin";
+    static constexpr size_t kEntriesPerSnpObj = 2;
+
+    struct StoredSnapshot {
+        nuraft::ptr<nuraft::snapshot> meta;
+        std::map<std::string, std::string> kv;
+    };
+
+    struct StagingSnapshot {
+        size_t expected_entries = 0;
+        std::map<std::string, std::string> kv;
+        bool complete = false;
+    };
+
+    static nuraft::ptr<nuraft::snapshot> clone_snapshot(nuraft::snapshot& s) {
+        try {
+            auto ser = s.serialize();
+            ser->pos(0);
+            return nuraft::snapshot::deserialize(*ser);
+        } catch (...) {
+            return nullptr;
+        }
+    }
+
+    bool persist_snapshot(nuraft::snapshot& s, const std::map<std::string, std::string>& kv) {
+        auto ser = s.serialize();
+        std::string blob;
+        append_u64(blob, static_cast<uint64_t>(ser->size()));
+        blob.append(reinterpret_cast<const char*>(ser->data_begin()), ser->size());
+        append_u64(blob, static_cast<uint64_t>(kv.size()));
+        for (const auto& [k, v] : kv) {
+            append_u64(blob, static_cast<uint64_t>(k.size()));
+            blob.append(k);
+            append_u64(blob, static_cast<uint64_t>(v.size()));
+            blob.append(v);
+        }
+        return write_file(kSnapshotFile, blob, durable_fsync_);
+    }
+
+    void reload_snapshot_from_disk() {
+        auto data = read_framed_file(kSnapshotFile);
+        if (!data || data->empty()) return;
+        std::string_view view(*data);
+        size_t pos = 0;
+        uint64_t meta_sz = 0;
+        if (!read_u64(view, pos, meta_sz) || meta_sz == 0 || meta_sz >= 0x80000000ULL ||
+            meta_sz > view.size() - pos) {
+            return;
+        }
+        nuraft::ptr<nuraft::snapshot> snap;
+        try {
+            auto buf = nuraft::buffer::alloc(static_cast<size_t>(meta_sz));
+            std::memcpy(buf->data_begin(), view.data() + pos, static_cast<size_t>(meta_sz));
+            buf->pos(0);
+            snap = nuraft::snapshot::deserialize(*buf);
+        } catch (...) {
+            return;
+        }
+        if (!snap) return;
+        pos += static_cast<size_t>(meta_sz);
+        uint64_t count = 0;
+        if (!read_u64(view, pos, count) || count > 1'000'000ULL) return;
+        std::map<std::string, std::string> loaded_kv;
+        for (uint64_t i = 0; i < count; ++i) {
+            uint64_t klen = 0;
+            uint64_t vlen = 0;
+            if (!read_u64(view, pos, klen) || klen > view.size() - pos) return;
+            std::string key(view.substr(pos, static_cast<size_t>(klen)));
+            pos += static_cast<size_t>(klen);
+            if (!read_u64(view, pos, vlen) || vlen > view.size() - pos) return;
+            std::string val(view.substr(pos, static_cast<size_t>(vlen)));
+            pos += static_cast<size_t>(vlen);
+            loaded_kv[std::move(key)] = std::move(val);
+        }
+        if (pos != view.size()) return;
+        last_snapshot_ = snap;
+        last_committed_idx_ = snap->get_last_log_idx();
+        kv_ = std::move(loaded_kv);
+        snapshots_by_idx_[static_cast<uint64_t>(snap->get_last_log_idx())] = StoredSnapshot{snap, kv_};
+    }
+
     int32_t node_id_ = 0;
     ClusterEnv& env_;
+    bool snapshots_enabled_ = false;
     std::function<uint64_t()> current_term_fn_;
     std::function<uint64_t(uint64_t)> term_at_fn_;
     nuraft::ulong last_committed_idx_ = 0;
     std::map<std::string, std::string> kv_;
+    nuraft::ptr<nuraft::snapshot> last_snapshot_;
+    std::map<uint64_t, StoredSnapshot> snapshots_by_idx_;
+    std::map<uint64_t, StagingSnapshot> staging_snps_;
 };
 
 // NuRaft rpc_client riding on top of DetLoom's simulated Network (UdpSocket).
@@ -857,7 +1200,9 @@ public:
         if (!alive_lock || !(*alive_lock) || !sock_ || sock_->is_closed()) {
             nuraft::ptr<nuraft::resp_msg> nil_resp(nullptr);
             auto err = nuraft::cs_new<nuraft::rpc_exception>("host offline", req);
-            when_done(nil_resp, err);
+            try {
+                when_done(nil_resp, err);
+            } catch (const NuRaftSystemExitException&) {}
             return;
         }
 
@@ -887,7 +1232,9 @@ public:
                 nuraft::ptr<nuraft::resp_msg> nil_resp(nullptr);
                 auto err = nuraft::cs_new<nuraft::rpc_exception>("rpc timeout", finished.req);
                 if (finished.when_done) {
-                    finished.when_done(nil_resp, err);
+                    try {
+                        finished.when_done(nil_resp, err);
+                    } catch (const NuRaftSystemExitException&) {}
                 }
             });
 
@@ -961,6 +1308,8 @@ struct NuRaftClusterConfig {
     int32_t heartbeat_ms = 30;
     int32_t election_min_ms = 90;
     int32_t election_max_ms = 180;
+    int32_t snapshot_distance = 0; // 0 disables snapshots (preserves core log-replication baselines)
+    int32_t reserved_log_items = 100000;
     bool durable_fsync = true;
     bool verbose = false;
 };
@@ -986,7 +1335,7 @@ inline detloom::Task run_nuraft_node(detloom::HostContext& ctx,
     // Shared weak-handle slot so callbacks never dangle even if NuRaft invokes them during teardown.
     auto weak_srv = std::make_shared<std::weak_ptr<SimRaftServer>>();
     auto sm = nuraft::cs_new<KvStateMachine>(
-        node_id, *env,
+        node_id, *env, ctx.disk(), cfg.durable_fsync, cfg.snapshot_distance > 0,
         [weak_srv]() -> uint64_t {
             if (auto s = weak_srv->lock()) return static_cast<uint64_t>(s->get_term());
             return 0;
@@ -1004,8 +1353,8 @@ inline detloom::Task run_nuraft_node(detloom::HostContext& ctx,
     params.with_rpc_failure_backoff(0);
     params.with_max_append_size(cfg.max_append_size);
     params.with_client_req_timeout(10000000);
-    params.with_reserved_log_items(100000);
-    params.with_snapshot_enabled(0); // Focus on core Raft log replication & commit safety
+    params.with_reserved_log_items(cfg.reserved_log_items);
+    params.with_snapshot_enabled(cfg.snapshot_distance);
     params.with_auto_forwarding(false);
     params.return_method_ = nuraft::raft_params::async_handler;
     params.use_bg_thread_for_urgent_commit_ = false;
@@ -1035,7 +1384,11 @@ inline detloom::Task run_nuraft_node(detloom::HostContext& ctx,
 
     nuraft::ptr<nuraft::msg_handler> mh = server;
     rpc_ep->listen(mh);
-    server->start_deterministic();
+    try {
+        server->start_deterministic();
+    } catch (const NuRaftSystemExitException&) {
+        co_return;
+    }
 
     // RAII guard guarantees clean shutdown when DetLoom crashes/cancels this host coroutine.
     struct NodeCleanup {
@@ -1099,12 +1452,18 @@ inline detloom::Task run_nuraft_node(detloom::HostContext& ctx,
             auto req = it->second.req;
             if (req->get_type() == nuraft::msg_type::pre_vote_request) {
                 server->sync_virtual_hb_elapsed(timer->is_virtual_hb_expired());
-            } else if (req->get_type() == nuraft::msg_type::append_entries_request) {
+            } else if (req->get_type() == nuraft::msg_type::append_entries_request ||
+                       req->get_type() == nuraft::msg_type::install_snapshot_request) {
                 if (req->get_term() >= server->get_term()) {
                     timer->mark_valid_hb_received();
                 }
             }
-            auto resp = server->deliver_rpc(*req);
+            nuraft::ptr<nuraft::resp_msg> resp;
+            try {
+                resp = server->deliver_rpc(*req);
+            } catch (const NuRaftSystemExitException&) {
+                break;
+            }
             if (!resp) continue;
 
             // Re-lookup in case process_req mutated inflight_rpcs.
@@ -1127,7 +1486,11 @@ inline detloom::Task run_nuraft_node(detloom::HostContext& ctx,
             if (finished.client_abandoned && *finished.client_abandoned) continue;
             if (finished.when_done && finished.resp) {
                 nuraft::ptr<nuraft::rpc_exception> nil_err(nullptr);
-                finished.when_done(finished.resp, nil_err);
+                try {
+                    finished.when_done(finished.resp, nil_err);
+                } catch (const NuRaftSystemExitException&) {
+                    break;
+                }
             }
         }
     }

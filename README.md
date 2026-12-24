@@ -60,6 +60,9 @@ cmake --build build-nuraft --target nuraft_dst_showcase --parallel
 ./build-nuraft/showcase/nuraft/nuraft_dst_showcase --mode chaos --seeds 25 --threads 2 --trace-out nuraft_bug.jsonl
 python3 tools/render_trace.py nuraft_bug.jsonl -o nuraft_bug.html
 
+# Run snapshot-sync chaos (reproduces upstream PR #657 N8 Leader fatal exit on Seed 2, ddmin 13 -> 4 events)
+./build-nuraft/showcase/nuraft/nuraft_dst_showcase --mode snapshot-chaos --seed 2 --seeds 1 --expect-bug
+
 # Run injected missing-fsync durability fault scenario (Seed 4, 0xa671b8e8f63e15e5)
 ./build-nuraft/showcase/nuraft/nuraft_dst_showcase --mode missing-fsync --seed 4 --seeds 1 --no-shrink
 ```

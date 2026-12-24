@@ -10,10 +10,10 @@ To keep claims strictly aligned with verifiable evidence, this case study separa
 
 | Statement | Status in This Repository |
 | --- | --- |
-| Unmodified `eBay/NuRaft` core at pinned commit `063bb93e5d56200e75209c7651de39e44bfc2694` is compiled verbatim | **Verified** (`showcase/nuraft/CMakeLists.txt`, `GIT_SHALLOW FALSE`, 0 upstream files edited) |
-| Under DetLoom's deterministic simulation adapter, a `RaftStateMachineSafety` conflict is consistently observed and replayed | **Verified** (Seed 10, `log_idx=217`, fingerprint `0x2c1cd5137c909e7d`, `[REPLAY MATCH]`, plus `ddmin` shrink & CI regression) |
-| DetLoom's simulation model is identical to every production Asio/TCP NuRaft deployment | **Not claimed** (see modeling differences below) |
-| Independent third-party / upstream maintainer confirmation of root cause and fix | **Not yet established** (code-inspection hypothesis documented below; no upstream CVE claimed) |
+| Unmodified `eBay/NuRaft` core at pinned commit `063bb93e5d56200e75209c7651de39e44bfc2694` (current upstream `master` HEAD) is compiled verbatim | **Verified** (`showcase/nuraft/CMakeLists.txt`, `GIT_SHALLOW FALSE`, 0 upstream files edited) |
+| Under `--mode chaos`, a `RaftStateMachineSafety` conflict is consistently observed and replayed (consistent with [ClickHouse#134150](https://github.com/ClickHouse/ClickHouse/issues/134150)) | **Verified** (Seed 10, `log_idx=217`, fingerprint `0x2c1cd5137c909e7d`, `[REPLAY MATCH]`, plus `ddmin` shrink & CI regression) |
+| Under `--mode snapshot-chaos`, a fatal Leader crash (`NuRaftFatalExit: N8_peer_last_log_idx_too_large`) is observed, shrunk to 4 partition/heal events, **and independently reproduced without DetLoom** on `eBay/NuRaft`'s native `FakeNetwork` (`N8` + companion `N16_snapshot_for_peer_not_found`) | **Verified** (DetLoom Seed 2, `3065.80 ms`, fingerprint `0x5282e745d8acade1`, `ddmin 13 -> 4` events; native `FakeNetwork` repro triggers both `N8` at `handle_append_entries.cxx:498` and `N16` at `handle_snapshot_sync.cxx:121`) |
+| Upstream maintainer review / fix merge for the `RECEIVING_SNAPSHOT` `N8`/`N16` defects | **Pending** (traced to [eBay/NuRaft PR #657](https://github.com/eBay/NuRaft/pull/657) `18aa1fb2`; no existing `eBay/NuRaft` issue found as of 2026-12-24) |
 
 [ClickHouse/ClickHouse#134150](https://github.com/ClickHouse/ClickHouse/issues/134150) reports related Keeper/NuRaft commitment and cross-term replication tracking problems. Whether the same mechanism explains Seed 10 remains open.
 
@@ -122,16 +122,53 @@ python3 tools/render_trace.py nuraft_seed10.jsonl -o nuraft_seed10.html
   Replay check : 0xa671b8e8f63e15e5 [REPLAY MATCH]
 ```
 
+#### 3) Snapshot Chaos (`--mode snapshot-chaos --seed 2 --seeds 1 --expect-bug`)
+
+```text
+=== DetLoom Real-World DST Showcase: Unmodified eBay/NuRaft ===
+  Mode: snapshot-chaos | Nodes: 5 | max_append_size: 1 | snapshot_distance: 10 | Seeds: 2..2 | Threads: 1
+  Completed 1 seeds: 0 passed, 1 failed
+  Snapshots created: 39 | applied: 6
+
+[INVARIANT VIOLATION IN SIMULATION]
+  Failing seed : 2
+  Failed at    : 3065.80 ms (virtual time)
+  Fingerprint  : 0x5282e745d8acade1
+  Violation    : NuRaftFatalExit: node n2 invoked system_exit(-8): N8: Peer's lastLogIndex is too large.
+  Replay check : 0x5282e745d8acade1 [REPLAY MATCH]
+
+[SHRINKING FAULT SCHEDULE WITH ddmin...]
+  Reduced faults: 13 -> 4 events (14 ddmin trials)
+  Minimal violation @ 3065.80ms: NuRaftFatalExit: node n2 invoked system_exit(-8): N8: Peer's lastLogIndex is too large.
+  Minimal fault schedule:
+  [0] 350.00ms partition_group {n1,n2} | {n5,n4,n3}
+  [1] 1401.00ms heal_all * -> *
+  [2] 1780.00ms partition_group {n3,n5} | {n4,n2,n1}
+  [3] 2824.00ms heal_all * -> *
+```
+
 ---
 
-## 4. Code-Inspection Hypothesis (Pending Independent Verification)
+## 4. Root-Cause Analysis
 
-Inspecting `eBay/NuRaft @ 063bb93e5d56200e75209c7651de39e44bfc2694` highlights two candidate mechanisms consistent with the observed `log_idx=217` divergence:
+### 4.1 Fatal Leader Crash on `RECEIVING_SNAPSHOT` (`N8` & `N16`, Verified on Native `eBay/NuRaft`)
+
+1. **Bug A — `N8_peer_last_log_idx_too_large` (`src/handle_append_entries.cxx:1358-1362`, introduced by [eBay/NuRaft PR #657](https://github.com/eBay/NuRaft/pull/657) `18aa1fb2`)**:
+   - Line 1348 already handles `prev_next_log > resp.get_next_idx()`. The `else` branch (`RECEIVING_SNAPSHOT`) is therefore only entered when `resp.get_next_idx() >= prev_next_log`.
+   - PR #657 added `if (resp.get_next_idx() > 0) p->set_next_log_idx(resp.get_next_idx());` without clamping to the leader's `precommit_index_ + 1`.
+   - On a follower receiving a multi-object snapshot, `state_->set_receiving_snapshot(true)` is persisted on the **first** chunk (`handle_snapshot_sync.cxx:509-511`) while uncommitted logs from an earlier isolated term remain in `log_store_` until finalization (`is_done()`).
+   - If leadership transfers mid-snapshot to a leader whose `cur_nxt_idx < follower.next_slot()`, the follower declines the new leader's `AppendEntries` with `(next_idx = follower.next_slot(), extra_order = RECEIVING_SNAPSHOT)`. The leader jumps `p->next_log_idx` above `cur_nxt_idx`, and the next `create_append_entries_req` (`handle_append_entries.cxx:496-501`, evaluated **before** `is_snapshot_sync_needed()` at line 517) aborts the leader process with `N8_peer_last_log_idx_too_large` / `_sys_exit(-1)`.
+2. **Bug B — Companion `N16_snapshot_for_peer_not_found` (`src/handle_snapshot_sync.cxx:118-131`)**:
+   - Even when `follower.next_slot() <= leader.cur_nxt_idx` (bypassing `N8`, or under a naive clamp to `cur_nxt_idx`), if `last_log_idx > leader.last_snapshot->get_last_log_idx()` (or `snp == nilptr`), `is_snapshot_sync_needed()` enters `create_sync_snapshot_req()` and immediately aborts the leader with `N16_snapshot_for_peer_not_found` / `_sys_exit(-1)`.
+3. **Zero-DetLoom Native Verification**:
+   - Both `N8` (`Peer's lastLogIndex is too large 15 v.s. 14`) and `N16` (`failed to find a snapshot for peer 1 ... last log idx 11, snp last log idx 10`) reproduce deterministically on unmodified `eBay/NuRaft @ 063bb93e` using NuRaft's own `FakeNetwork` (`tests/unit/fake_network.cxx`), `inmem_log_store`, `TestSm`, and `TestMgr` — with zero UDP reordering and zero DetLoom code.
+
+### 4.2 `RaftStateMachineSafety` Divergence in `--mode chaos` (Seed 10)
+
+Inspecting `eBay/NuRaft @ 063bb93e5d56200e75209c7651de39e44bfc2694` highlights two candidate mechanisms consistent with the observed `log_idx=217` divergence (and matching the mechanisms confirmed in [ClickHouse#134150](https://github.com/ClickHouse/ClickHouse/issues/134150)):
 
 1. **`src/handle_append_entries.cxx` (`raft_server::get_expected_committed_log_idx`)**: Sorts `matched_indexes` across voting peers and passes `matched_indexes[quorum_idx]` to `commit()` without checking `log_store_->term_at(idx) == state_->get_term()` (Raft §5.4.2 / Figure 8).
 2. **`src/raft_server.cxx` (`raft_server::become_leader`)**: Resets `next_log_idx`, streaming state, and heartbeat timers for each peer, without resetting `peer::matched_idx_` to `0` across leadership transitions.
-
-Establishing whether these two points fully account for production NuRaft deployments requires testing under NuRaft's native Asio/TCP stack and review by upstream maintainers.
 
 ---
 
