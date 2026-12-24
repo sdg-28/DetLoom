@@ -12,7 +12,7 @@ To keep claims strictly aligned with verifiable evidence, this case study separa
 | --- | --- |
 | Unmodified `eBay/NuRaft` core at pinned commit `063bb93e5d56200e75209c7651de39e44bfc2694` (current upstream `master` HEAD) is compiled verbatim | **Verified** (`showcase/nuraft/CMakeLists.txt`, `GIT_SHALLOW FALSE`, 0 upstream files edited) |
 | Under `--mode chaos`, a `RaftStateMachineSafety` conflict is consistently observed and replayed (consistent with [ClickHouse#134150](https://github.com/ClickHouse/ClickHouse/issues/134150)) | **Verified** (Seed 10, `log_idx=217`, fingerprint `0x2c1cd5137c909e7d`, `[REPLAY MATCH]`, plus `ddmin` shrink & CI regression) |
-| Under `--mode snapshot-chaos`, a fatal Leader crash (`NuRaftFatalExit: N8_peer_last_log_idx_too_large`) is observed, shrunk to 4 partition/heal events, **and independently reproduced without DetLoom** on `eBay/NuRaft`'s native `FakeNetwork` (`N8` + companion `N16_snapshot_for_peer_not_found`) | **Verified** (DetLoom Seed 2, `3065.80 ms`, fingerprint `0x5282e745d8acade1`, `ddmin 13 -> 4` events; native `FakeNetwork` repro triggers both `N8` at `handle_append_entries.cxx:498` and `N16` at `handle_snapshot_sync.cxx:121`) |
+| Under `--mode snapshot-chaos`, a fatal Leader crash (`NuRaftFatalExit: N8_peer_last_log_idx_too_large`) is observed, shrunk to 4 partition/heal events, **and independently reproduced without DetLoom** on `eBay/NuRaft`'s native `FakeNetwork` (`N8` + companion `N16_snapshot_for_peer_not_found`) | **Verified** (DetLoom Seed 2, `3065.80 ms`, fingerprint `0x172ac283ea1e68d9`, `ddmin 13 -> 4` events; native `FakeNetwork` repro triggers both `N8` at `handle_append_entries.cxx:498` and `N16` at `handle_snapshot_sync.cxx:121`) |
 | Upstream maintainer review / fix merge for the `RECEIVING_SNAPSHOT` `N8`/`N16` defects | **Pending** (traced to [eBay/NuRaft PR #657](https://github.com/eBay/NuRaft/pull/657) `18aa1fb2`; no existing `eBay/NuRaft` issue found as of 2026-12-24) |
 
 [ClickHouse/ClickHouse#134150](https://github.com/ClickHouse/ClickHouse/issues/134150) reports related Keeper/NuRaft commitment and cross-term replication tracking problems. Whether the same mechanism explains Seed 10 remains open.
@@ -133,9 +133,9 @@ python3 tools/render_trace.py nuraft_seed10.jsonl -o nuraft_seed10.html
 [INVARIANT VIOLATION IN SIMULATION]
   Failing seed : 2
   Failed at    : 3065.80 ms (virtual time)
-  Fingerprint  : 0x5282e745d8acade1
+  Fingerprint  : 0x172ac283ea1e68d9
   Violation    : NuRaftFatalExit: node n2 invoked system_exit(-8): N8: Peer's lastLogIndex is too large.
-  Replay check : 0x5282e745d8acade1 [REPLAY MATCH]
+  Replay check : 0x172ac283ea1e68d9 [REPLAY MATCH]
 
 [SHRINKING FAULT SCHEDULE WITH ddmin...]
   Reduced faults: 13 -> 4 events (14 ddmin trials)

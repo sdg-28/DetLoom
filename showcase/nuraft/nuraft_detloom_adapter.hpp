@@ -889,6 +889,7 @@ public:
           term_at_fn_(std::move(term_at_fn)) {
         if (snapshots_enabled_) {
             reload_snapshot_from_disk();
+            reload_staging_from_disk();
         }
     }
 
@@ -988,14 +989,19 @@ public:
             st.expected_entries = static_cast<size_t>(total_entries);
             st.complete = (total_entries == 0 && is_last_obj);
             staging_snps_[idx] = std::move(st);
+            persist_staging_to_disk();
             ++obj_id;
             return;
         }
         auto it = staging_snps_.find(idx);
-        if (it == staging_snps_.end()) return;
+        if (it == staging_snps_.end()) {
+            obj_id = 0; // Force leader to restart from object 0 if staging state is absent.
+            return;
+        }
         uint64_t count = 0;
         if (!read_u64(view, pos, count) || count > kEntriesPerSnpObj) {
             staging_snps_.erase(it);
+            persist_staging_to_disk();
             return;
         }
         for (uint64_t i = 0; i < count; ++i) {
@@ -1003,12 +1009,14 @@ public:
             uint64_t vlen = 0;
             if (!read_u64(view, pos, klen) || klen > view.size() - pos) {
                 staging_snps_.erase(it);
+                persist_staging_to_disk();
                 return;
             }
             std::string key(view.substr(pos, static_cast<size_t>(klen)));
             pos += static_cast<size_t>(klen);
             if (!read_u64(view, pos, vlen) || vlen > view.size() - pos) {
                 staging_snps_.erase(it);
+                persist_staging_to_disk();
                 return;
             }
             std::string val(view.substr(pos, static_cast<size_t>(vlen)));
@@ -1017,11 +1025,13 @@ public:
         }
         if (pos != view.size()) {
             staging_snps_.erase(it);
+            persist_staging_to_disk();
             return;
         }
         if (is_last_obj) {
             it->second.complete = (it->second.kv.size() == it->second.expected_entries);
         }
+        persist_staging_to_disk();
         ++obj_id;
     }
 
@@ -1042,6 +1052,7 @@ public:
         }
         kv_ = std::move(it->second.kv);
         staging_snps_.erase(it);
+        persist_staging_to_disk();
         last_committed_idx_ = s.get_last_log_idx();
         last_snapshot_ = snap_copy;
         snapshots_by_idx_[idx] = StoredSnapshot{snap_copy, kv_};
@@ -1080,6 +1091,7 @@ public:
 
 private:
     static constexpr const char* kSnapshotFile = "snapshot.bin";
+    static constexpr const char* kStagingFile = "snapshot_staging.bin";
     static constexpr size_t kEntriesPerSnpObj = 2;
 
     struct StoredSnapshot {
@@ -1158,6 +1170,58 @@ private:
         last_committed_idx_ = snap->get_last_log_idx();
         kv_ = std::move(loaded_kv);
         snapshots_by_idx_[static_cast<uint64_t>(snap->get_last_log_idx())] = StoredSnapshot{snap, kv_};
+    }
+
+    void persist_staging_to_disk() {
+        std::string blob;
+        append_u64(blob, static_cast<uint64_t>(staging_snps_.size()));
+        for (const auto& [idx, st] : staging_snps_) {
+            append_u64(blob, idx);
+            append_u64(blob, static_cast<uint64_t>(st.expected_entries));
+            append_u64(blob, st.complete ? 1ULL : 0ULL);
+            append_u64(blob, static_cast<uint64_t>(st.kv.size()));
+            for (const auto& [k, v] : st.kv) {
+                append_u64(blob, static_cast<uint64_t>(k.size()));
+                blob.append(k);
+                append_u64(blob, static_cast<uint64_t>(v.size()));
+                blob.append(v);
+            }
+        }
+        (void)write_file(kStagingFile, blob, durable_fsync_);
+    }
+
+    void reload_staging_from_disk() {
+        auto data = read_framed_file(kStagingFile);
+        if (!data || data->empty()) return;
+        std::string_view view(*data);
+        size_t pos = 0;
+        uint64_t nsnps = 0;
+        if (!read_u64(view, pos, nsnps) || nsnps > 1024ULL) return;
+        std::map<uint64_t, StagingSnapshot> loaded;
+        for (uint64_t s = 0; s < nsnps; ++s) {
+            uint64_t idx = 0, exp_entries = 0, complete = 0, kv_cnt = 0;
+            if (!read_u64(view, pos, idx) || !read_u64(view, pos, exp_entries) ||
+                !read_u64(view, pos, complete) || !read_u64(view, pos, kv_cnt) ||
+                exp_entries > 1'000'000ULL || kv_cnt > 1'000'000ULL) {
+                return;
+            }
+            StagingSnapshot st;
+            st.expected_entries = static_cast<size_t>(exp_entries);
+            st.complete = (complete != 0);
+            for (uint64_t i = 0; i < kv_cnt; ++i) {
+                uint64_t klen = 0, vlen = 0;
+                if (!read_u64(view, pos, klen) || klen > view.size() - pos) return;
+                std::string key(view.substr(pos, static_cast<size_t>(klen)));
+                pos += static_cast<size_t>(klen);
+                if (!read_u64(view, pos, vlen) || vlen > view.size() - pos) return;
+                std::string val(view.substr(pos, static_cast<size_t>(vlen)));
+                pos += static_cast<size_t>(vlen);
+                st.kv[std::move(key)] = std::move(val);
+            }
+            loaded[idx] = std::move(st);
+        }
+        if (pos != view.size()) return;
+        staging_snps_ = std::move(loaded);
     }
 
     int32_t node_id_ = 0;

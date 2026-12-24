@@ -123,6 +123,34 @@ int main() {
         return 16;
     }
 
+    // Mid-snapshot crash/restart must preserve persisted staging chunks and complete cleanly.
+    detloom::VirtualDisk disk3("n3", sim.scheduler(), detloom::Rng(3), sim.trace());
+    auto alive3 = std::make_shared<bool>(true);
+    detloom::HostDisk host3(&disk3, alive3);
+    {
+        KvStateMachine partial_rx(3, env, host3, true, true, []() { return 1ULL; }, [](uint64_t) { return 1ULL; });
+        nuraft::ulong oid = 0;
+        bool last_flag = false;
+        nuraft::ptr<nuraft::buffer> obj0;
+        if (restarted.read_logical_snp_obj(snap, user_ctx, oid, obj0, last_flag) != 0) return 22;
+        partial_rx.save_logical_snp_obj(snap, oid, *obj0, true, last_flag);
+        nuraft::ptr<nuraft::buffer> obj1;
+        if (restarted.read_logical_snp_obj(snap, user_ctx, oid, obj1, last_flag) != 0) return 23;
+        partial_rx.save_logical_snp_obj(snap, oid, *obj1, false, last_flag);
+    }
+    // Simulated restart of receiver after receiving obj 0 and obj 1; finish remaining chunks.
+    {
+        KvStateMachine resumed_rx(3, env, host3, true, true, []() { return 1ULL; }, [](uint64_t) { return 1ULL; });
+        nuraft::ulong oid = 2;
+        bool last_flag = false;
+        while (!last_flag) {
+            nuraft::ptr<nuraft::buffer> obj_buf;
+            if (restarted.read_logical_snp_obj(snap, user_ctx, oid, obj_buf, last_flag) != 0) return 24;
+            resumed_rx.save_logical_snp_obj(snap, oid, *obj_buf, false, last_flag);
+        }
+        if (!resumed_rx.apply_snapshot(snap) || resumed_rx.kv() != restarted.kv()) return 25;
+    }
+
     // Corrupted snapshot.bin must be rejected cleanly on restart.
     auto snap_raw = host2.read_file_sync("snapshot.bin");
     if (!snap_raw || snap_raw->size() < 20) return 17;
