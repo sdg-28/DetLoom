@@ -92,8 +92,10 @@ Existing C++ systems (`NuRaft`, `LevelDB`, `RocksDB`, `SQLite` VFS) typically ex
 - **Timers & Background Workers** → `Scheduler::schedule_host_after(host, delay, cb)` + `cancel_event(id)` (honors `pause_host`/`resume_host` gray failures and `crash`/`restart`).
 - **Synchronous Storage Interfaces** (`log_store`, `Env`, `VFS`) → liveness-guarded `HostDisk::write_file_sync` / `pwrite_sync` / `append_sync` / `fsync_sync` / `rename_file_sync` / `read_file_sync` backed by DetLoom's crash-consistent `VirtualDisk` (page cache, crash rollback, torn writes, `crash_reorder_rate`).
 - **Network & RPC** → `UdpSocket` / `TcpStream` / `rpc::send_rpc` with partitions, one-way cuts, heavy-tail `LatencyDistribution`, reordering, and automatic SVG trace arrows.
-- **Quorum Chaos & Shrinking** → `FaultAction::PartitionGroup` + `shrink_fault_schedule` (`ddmin`) shrinks multi-node failure schedules down to minimal atomic group cuts.
+- **Quorum Chaos & Shrinking** → `FaultAction::PartitionGroup` + `shrink_fault_schedule` / generic `detloom::ddmin_shrink<T>` shrinks multi-node fault schedules or custom workloads down to minimal 1-minimal reproducers.
 - **Single Umbrella Header** → `#include "detloom/detloom.hpp"`.
+
+Read the step-by-step adoption patterns, determinism traps, and storage checklists in [**`docs/INTEGRATION_GUIDE.md`**](docs/INTEGRATION_GUIDE.md).
 
 ---
 

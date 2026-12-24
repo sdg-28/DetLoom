@@ -95,6 +95,7 @@ The following results describe earlier source snapshots. Their counts and finger
 - `README.md`: Architecture overview, NuRaft & LevelDB showcases, non-coroutine adoption guide, CMake options, CLI demo usage
 - `docs/CASE_STUDY_NURAFT.md`: Full NuRaft root-cause write-up, determinism traps, modeling notes, `ddmin` output, and verdict classification
 - `docs/CASE_STUDY_LEVELDB.md`: LevelDB crash-consistency fuzzer architecture, prefix-atomic oracle, modeling boundaries, and `VirtualDisk` POSIX rename findings
+- `docs/INTEGRATION_GUIDE.md`: Practical guide for adopting DetLoom in existing C++ systems (integration seams, 4 determinism traps, crash-consistent storage checklist, `ddmin_shrink<T>`, and CI hygiene)
 - `docs/HANDOVER.md`: This handover document
 - `include/detloom/`:
   - `detloom.hpp` (umbrella header)
@@ -147,8 +148,12 @@ See [`docs/CASE_STUDY_LEVELDB.md`](CASE_STUDY_LEVELDB.md) and the [build command
   - `include/detloom/chaos.hpp`, `src/chaos.cpp`, `showcase/leveldb/crash_fuzz.cpp`: Extracted reusable header-only `detloom::ddmin_shrink<T>` template and deduplicated both `shrink_fault_schedule` and `shrink_workload` onto it.
   - `showcase/leveldb/crash_fuzz.cpp`: Strengthened `[REPLAY MATCH]` via `RunOutcome::matches_outcome()` (checking all counters + violation + step) and printed `TraceHash`, cleared `captured_cuts` at the start of each `Compact` epoch so `CrashAtOpSeq` never gets stuck on stale cuts, and removed the redundant double `DB::Open` on `advance_live == true`.
   - `docs/CASE_STUDY_LEVELDB.md` & `README.md`: Added symmetric LevelDB case study documenting scope, prefix-atomic oracle, verified 200-seed results (2,268 crashes, 1,222 compactions, 486 `op_seq` cuts, 562 torn WALs, 543 unsynced rollbacks; `missing-wal-sync` `25 -> 2` ops in 27 trials), and `VirtualDisk` POSIX rename findings.
+- **2026-12-24 Post-`300db29` Review & Stage 3 Follow-Up** (pending local rebuild & CTest):
+  - `tests/test_chaos_shrink.cpp`: Added direct unit test `test_generic_ddmin_shrink_template` covering multi-element 1-minimality (`64 -> 3`), `try_empty = true/false`, and empty/1-element edge cases.
+  - `showcase/leveldb/recovery.cpp`: Enabled `torn_write_rate = 1.0` on compaction crash cuts so `table-append-*` and `manifest-append-*` cuts exercise torn unflushed `.ldb`/`MANIFEST` tails.
+  - `docs/INTEGRATION_GUIDE.md` & `README.md`: Added practical third-party C++ adoption guide distilling NuRaft and LevelDB integration lessons.
 
 ## Local verification (2026-12-24)
 
-- Clean combined Release build (`-DDETLOOM_WERROR=ON`, MinGW GCC 15.2.0 + Ninja): 0 warnings across Core + LevelDB + NuRaft; **15/15 CTest suites passed** (4.61s).
-- Extended LevelDB 200-seed fuzz (`--ops 60`): **200/200 passed**; `replay`, `missing-wal-sync`, and `missing-dir-sync` all verified with `[REPLAY MATCH]`.
+- `300db29` clean combined Release build (`-DDETLOOM_WERROR=ON`, MinGW GCC 15.2.0 + Ninja): 0 warnings across Core + LevelDB + NuRaft; **15/15 CTest suites passed** (4.61s). GitHub Actions Run `51537335990`: 10/10 completed jobs passed.
+- Pending: local rebuild & CTest re-run for the post-`300db29` edits (`test_chaos_shrink.cpp`, `showcase/leveldb/recovery.cpp`).

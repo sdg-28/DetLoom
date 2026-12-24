@@ -195,10 +195,67 @@ static void test_partition_group_atomic_cut_and_describe() {
     std::cout << "[PASS] test_partition_group_atomic_cut_and_describe\n";
 }
 
+static void test_generic_ddmin_shrink_template() {
+    // 1. Multi-element hidden dependency in a 64-element input must shrink to exact 1-minimal subset.
+    std::vector<int> input(64);
+    for (int i = 0; i < 64; ++i) input[static_cast<size_t>(i)] = i;
+
+    auto has_all_three = [](const std::vector<int>& cand) {
+        bool a = false, b = false, c = false;
+        for (int x : cand) {
+            if (x == 3) a = true;
+            if (x == 17) b = true;
+            if (x == 42) c = true;
+        }
+        return a && b && c;
+    };
+
+    auto res = ddmin_shrink(input, has_all_three, /*try_empty=*/true);
+    CHECK(res.shrunk);
+    CHECK(res.original_count == 64);
+    CHECK(res.minimal == (std::vector<int>{3, 17, 42}));
+    CHECK(res.trials_run > 0);
+
+    // 2. try_empty = true shrinks to empty when empty input already fails.
+    auto empty_res = ddmin_shrink(std::vector<int>{1, 2, 3},
+                                  [](const std::vector<int>&) { return true; },
+                                  /*try_empty=*/true);
+    CHECK(empty_res.shrunk);
+    CHECK(empty_res.minimal.empty());
+    CHECK(empty_res.trials_run == 1);
+
+    // 3. try_empty = false never tests empty candidate and stops at 1 element.
+    bool saw_empty = false;
+    auto non_empty_res = ddmin_shrink(
+        std::vector<int>{10, 20, 30, 40},
+        [&](const std::vector<int>& cand) {
+            if (cand.empty()) saw_empty = true;
+            return !cand.empty();
+        },
+        /*try_empty=*/false);
+    CHECK(!saw_empty);
+    CHECK(non_empty_res.shrunk);
+    CHECK(non_empty_res.minimal.size() == 1);
+
+    // 4. Empty and 1-element inputs with try_empty = false terminate cleanly with 0 trials.
+    auto zero_res = ddmin_shrink(std::vector<int>{},
+                                 [](const std::vector<int>&) { return true; },
+                                 /*try_empty=*/false);
+    CHECK(!zero_res.shrunk && zero_res.minimal.empty() && zero_res.trials_run == 0);
+    auto one_res = ddmin_shrink(std::vector<int>{99},
+                                [](const std::vector<int>&) { return true; },
+                                /*try_empty=*/false);
+    CHECK(!one_res.shrunk && one_res.minimal == std::vector<int>{99} && one_res.trials_run == 0);
+
+    std::cout << "[PASS] test_generic_ddmin_shrink_template (64 -> " << res.minimal.size()
+              << " in " << res.trials_run << " trials)\n";
+}
+
 int main() {
     test_scheduler_boundary_and_clock_drift();
     test_ddmin_fault_schedule_shrinker();
     test_partition_group_atomic_cut_and_describe();
-    std::cout << "tests/test_chaos_shrink.cpp: " << 3 << " tests passed.\n";
+    test_generic_ddmin_shrink_template();
+    std::cout << "tests/test_chaos_shrink.cpp: " << 4 << " tests passed.\n";
     return 0;
 }

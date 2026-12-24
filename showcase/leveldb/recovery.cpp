@@ -147,6 +147,9 @@ void compaction(VirtualDisk disk) {
                      "before-CURRENT", "after-CURRENT"})
         require(cuts.contains(key), std::string("missing cut: ") + key);
     for (auto& [label, image] : cuts) {
+        detloom::DiskFaultConfig torn_cfg;
+        torn_cfg.torn_write_rate = 1.0;
+        image.set_fault_config(torn_cfg);
         image.on_host_crash();
         DiskEnv restart(image);
         auto recovered = open_db(restart);
