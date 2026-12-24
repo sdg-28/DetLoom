@@ -118,6 +118,8 @@ DiskResult VirtualDisk::append_sync(const std::string& path, std::string data) {
         const size_t off = pit->second.data->size();
         pit->second.data->append(data);
         pit->second.dirty_ranges.push_back(DirtyRange{off, nbytes});
+        pit->second.atomic_rename = false;
+        pit->second.rename_source.reset();
     } else {
         std::string existing;
         size_t stable_prefix = 0;
@@ -180,6 +182,8 @@ DiskResult VirtualDisk::pwrite_sync(const std::string& path, size_t offset, std:
         }
         std::copy(data.begin(), data.end(), buf.begin() + static_cast<std::ptrdiff_t>(offset));
         pit->second.dirty_ranges.push_back(DirtyRange{offset, nbytes});
+        pit->second.atomic_rename = false;
+        pit->second.rename_source.reset();
     } else {
         std::string existing;
         size_t stable_prefix = 0;
@@ -291,6 +295,8 @@ DiskResult VirtualDisk::ftruncate_sync(const std::string& path, size_t new_size)
     auto& entry = page_cache_.try_emplace(path, DirtyEntry{std::nullopt, old_size, {}, false}).first->second;
     entry.data = std::move(*cur);
     entry.stable_prefix_len = std::min(entry.stable_prefix_len, new_size);
+    entry.atomic_rename = false;
+    entry.rename_source.reset();
     if (new_size > old_size) {
         entry.dirty_ranges.push_back({old_size, new_size - old_size});
     } else {
@@ -461,8 +467,10 @@ DiskResult VirtualDisk::rename_file_sync(const std::string& old_path, const std:
     }
     const size_t nbytes = cur->size();
     const bool source_durable = !page_cache_.contains(old_path) && durable_files_.contains(old_path);
-    page_cache_[new_path] = DirtyEntry{std::move(*cur), 0, {}, true, source_durable};
-    page_cache_[old_path] = DirtyEntry{std::nullopt, 0, {}, true, false};
+    page_cache_[new_path] = DirtyEntry{
+        std::move(*cur), 0, {}, true, source_durable,
+        source_durable ? std::optional<std::string>(old_path) : std::nullopt};
+    page_cache_[old_path] = DirtyEntry{std::nullopt, 0, {}, true, source_durable, std::nullopt};
     trace_.record(scheduler_.now(), TraceKind::DiskWrite, host_name_, new_path,
                   "rename_from=" + old_path);
     return DiskResult{DiskError::Ok, nbytes};
@@ -512,8 +520,44 @@ std::optional<std::string> VirtualDisk::read_durable_sync(const std::string& pat
 void VirtualDisk::on_host_crash() {
     if (page_cache_.empty()) return;
     const TimePoint now = scheduler_.now();
+    std::set<std::string> handled_paths;
+
+    // Resolve atomic renames of already-durable sources as indivisible pairs so
+    // crash_reorder_rate can never unlink old_path while rolling back new_path.
+    for (auto& [path, entry] : page_cache_) {
+        if (!entry.atomic_rename || !entry.data.has_value()) continue;
+        handled_paths.insert(path);
+        auto src_it = entry.rename_source.has_value()
+                          ? page_cache_.find(*entry.rename_source)
+                          : page_cache_.end();
+        const bool paired_src = (src_it != page_cache_.end() && src_it->second.atomic_rename &&
+                                 !src_it->second.data.has_value());
+        if (paired_src) {
+            handled_paths.insert(src_it->first);
+        }
+        if (cfg_.crash_reorder_rate > 0.0 && rng_.chance(cfg_.crash_reorder_rate)) {
+            durable_files_[path] = std::move(*entry.data);
+            ++stats_.crash_reordered_persists;
+            trace_.record(now, TraceKind::DiskCorrupt, host_name_, path, "crash_reordered_persist");
+            if (paired_src) {
+                durable_files_.erase(src_it->first);
+                ++stats_.crash_reordered_persists;
+                trace_.record(now, TraceKind::DiskCorrupt, host_name_, src_it->first,
+                              "crash_reordered_persist");
+            }
+        } else {
+            ++stats_.rollbacks;
+            trace_.record(now, TraceKind::DiskCrashRollback, host_name_, path, "unflushed_lost");
+            if (paired_src) {
+                ++stats_.rollbacks;
+                trace_.record(now, TraceKind::DiskCrashRollback, host_name_, src_it->first,
+                              "unflushed_lost");
+            }
+        }
+    }
 
     for (auto& [path, entry] : page_cache_) {
+        if (handled_paths.contains(path)) continue;
         // Out-of-order dirty file persistence on crash (models OS page-cache writeback reordering).
         if (cfg_.crash_reorder_rate > 0.0 && rng_.chance(cfg_.crash_reorder_rate)) {
             if (entry.data.has_value()) {

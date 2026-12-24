@@ -267,12 +267,67 @@ static void test_virtual_disk_atomic_rename_never_tears_durable_source() {
     std::cout << "[PASS] test_virtual_disk_atomic_rename_never_tears_durable_source\n";
 }
 
+static void test_virtual_disk_atomic_rename_pair_and_subsequent_write() {
+    // 1. Under crash_reorder_rate = 0.5, an atomic rename pair must either persist both
+    //    (new_path updated, old_path unlinked) or roll back both (old_path kept, new_path unchanged).
+    //    The file must never vanish or tear.
+    for (uint64_t seed = 1; seed <= 20; ++seed) {
+        Sim sim(700 + seed);
+        DiskFaultConfig dcfg;
+        dcfg.torn_write_rate = 1.0;
+        dcfg.crash_reorder_rate = 0.5;
+        sim.set_disk_fault_config(dcfg);
+
+        sim.register_host("store", [](HostContext& ctx) -> Task {
+            auto d = ctx.disk();
+            CHECK(d.write_file_sync("000002.dbtmp", "MANIFEST-000002\n").ok());
+            CHECK(d.fsync_sync("000002.dbtmp").ok());
+            CHECK(d.rename_file_sync("000002.dbtmp", "CURRENT").ok());
+            co_await ctx.sleep(50_ms);
+        });
+
+        sim.run_for(10_ms);
+        sim.crash("store");
+        auto cur = sim.host_disk("store")->read_durable_sync("CURRENT");
+        auto tmp = sim.host_disk("store")->read_durable_sync("000002.dbtmp");
+        CHECK(sim.host_disk("store")->stats().torn_writes == 0);
+        const bool persisted = cur.has_value() && *cur == "MANIFEST-000002\n" && !tmp.has_value();
+        const bool rolled_back = !cur.has_value() && tmp.has_value() && *tmp == "MANIFEST-000002\n";
+        CHECK(persisted || rolled_back);
+    }
+
+    // 2. Subsequent unflushed append after rename_file_sync must clear atomic_rename so it can tear.
+    {
+        Sim sim(777);
+        DiskFaultConfig dcfg;
+        dcfg.torn_write_rate = 1.0;
+        dcfg.crash_reorder_rate = 0.0;
+        sim.set_disk_fault_config(dcfg);
+
+        sim.register_host("store", [](HostContext& ctx) -> Task {
+            auto d = ctx.disk();
+            CHECK(d.write_file_sync("tmp", "prefix_").ok());
+            CHECK(d.fsync_sync("tmp").ok());
+            CHECK(d.rename_file_sync("tmp", "data").ok());
+            CHECK(d.append_sync("data", "unflushed_tail_payload_1234567890").ok());
+            co_await ctx.sleep(50_ms);
+        });
+
+        sim.run_for(10_ms);
+        sim.crash("store");
+        CHECK(sim.host_disk("store")->stats().torn_writes == 1);
+    }
+
+    std::cout << "[PASS] test_virtual_disk_atomic_rename_pair_and_subsequent_write\n";
+}
+
 int main() {
     test_virtual_disk_fsync_rollback_and_torn_write();
     test_virtual_disk_torn_write_strict_lower_bound_and_self_rename();
     test_virtual_disk_pwrite_torn_write_preserves_untouched_tail();
     test_virtual_disk_sync_api_crash_and_rename();
     test_virtual_disk_atomic_rename_never_tears_durable_source();
-    std::cout << "tests/test_disk.cpp: " << 5 << " tests passed.\n";
+    test_virtual_disk_atomic_rename_pair_and_subsequent_write();
+    std::cout << "tests/test_disk.cpp: " << 6 << " tests passed.\n";
     return 0;
 }

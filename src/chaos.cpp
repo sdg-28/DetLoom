@@ -268,81 +268,26 @@ ShrinkResult shrink_fault_schedule(
     }
     target_invariant = extract_invariant_name(res.violation_reason);
 
-    // Check empty schedule first (bug might not need any faults at all).
-    {
-        std::string r;
-        TimePoint t;
-        uint64_t fp = 0;
-        if (test_candidate({}, r, t, fp)) {
-            res.minimal_schedule = FaultSchedule{{}};
-            res.minimal_event_count = 0;
-            res.violation_reason = std::move(r);
-            res.failed_at = t;
-            res.trace_fingerprint = fp;
-            res.shrunk = (res.original_event_count > 0);
-            return res;
-        }
-    }
-
-    // Zeller's Delta Debugging (ddmin) — guarantees 1-minimality on exit.
-    size_t n = 2;
-    while (current.size() >= 2) {
-        const size_t chunk_size = (current.size() + n - 1) / n;
-        bool reduced = false;
-
-        // 1. Try each individual chunk (aggressive reduction).
-        for (size_t i = 0; i < current.size(); i += chunk_size) {
-            const size_t end = std::min(i + chunk_size, current.size());
-            std::vector<FaultEvent> subset(current.begin() + static_cast<std::ptrdiff_t>(i),
-                                           current.begin() + static_cast<std::ptrdiff_t>(end));
+    // Delegate reduction to generic Zeller Delta Debugging (ddmin) — guarantees 1-minimality.
+    auto dd = ddmin_shrink(
+        current,
+        [&](const std::vector<FaultEvent>& candidate) -> bool {
             std::string r;
             TimePoint t;
             uint64_t fp = 0;
-            if (test_candidate(subset, r, t, fp)) {
-                current = std::move(subset);
+            if (test_candidate(candidate, r, t, fp)) {
                 res.violation_reason = std::move(r);
                 res.failed_at = t;
                 res.trace_fingerprint = fp;
-                n = 2;
-                reduced = true;
-                break;
+                return true;
             }
-        }
-        if (reduced) continue;
+            return false;
+        },
+        /*try_empty=*/true);
 
-        // 2. Try complements (skip when n == 2 since complements equal the 2 chunks above).
-        if (n > 2) {
-            for (size_t i = 0; i < current.size(); i += chunk_size) {
-                const size_t end = std::min(i + chunk_size, current.size());
-                std::vector<FaultEvent> complement;
-                complement.reserve(current.size() - (end - i));
-                complement.insert(complement.end(), current.begin(),
-                                  current.begin() + static_cast<std::ptrdiff_t>(i));
-                complement.insert(complement.end(), current.begin() + static_cast<std::ptrdiff_t>(end),
-                                  current.end());
-                std::string r;
-                TimePoint t;
-                uint64_t fp = 0;
-                if (test_candidate(complement, r, t, fp)) {
-                    current = std::move(complement);
-                    res.violation_reason = std::move(r);
-                    res.failed_at = t;
-                    res.trace_fingerprint = fp;
-                    n = std::max<size_t>(n - 1, 2);
-                    reduced = true;
-                    break;
-                }
-            }
-            if (reduced) continue;
-        }
-
-        if (n >= current.size()) break;
-        n = std::min(current.size(), n * 2);
-    }
-
-    res.minimal_schedule = FaultSchedule{std::move(current)};
+    res.minimal_schedule = FaultSchedule{std::move(dd.minimal)};
     res.minimal_event_count = res.minimal_schedule.size();
-    res.shrunk = (res.minimal_event_count < res.original_event_count);
+    res.shrunk = dd.shrunk;
     return res;
 }
 

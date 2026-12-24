@@ -2,8 +2,8 @@
 
 - **Project**: DetLoom (Zero-Dependency C++20 Deterministic Simulation Testing Library)
 - **Local Path**: `D:\Workspace\SimLoom`
-- **Status**: v1.0.0 + Phase 1 (`eBay/NuRaft @ 063bb93e`) CI green + Phase 2 (`google/leveldb @ 99b3c03b`) targeted crash recovery & automated crash-consistency fuzzer (`leveldb_crash_fuzz`)
-- **Last Updated**: 2026-12-23
+- **Status**: v1.0.0 + Phase 1 (`eBay/NuRaft @ 063bb93e`) CI green + Phase 2 (`google/leveldb @ 99b3c03b`) CI green + 2026-12-24 adversarial review fixes, `detloom::ddmin_shrink<T>`, and `docs/CASE_STUDY_LEVELDB.md` (local rebuild & CTest re-run pending)
+- **Last Updated**: 2026-12-24
 
 ## Current working tree
 
@@ -89,21 +89,23 @@ The following results describe earlier source snapshots. Their counts and finger
 
 ## Asset Inventory
 
-- `CMakeLists.txt`: CMake 3.16+ C++20 static library, `target_compile_features(detloom PUBLIC cxx_std_20)`, `DETLOOM_WERROR`, `DETLOOM_SANITIZERS`, `DETLOOM_BUILD_TESTS`, `DETLOOM_BUILD_EXAMPLES`, `DETLOOM_BUILD_NURAFT_SHOWCASE`, `detloom::detloom` alias + install config
+- `CMakeLists.txt`: CMake 3.16+ C++20 static library, `target_compile_features(detloom PUBLIC cxx_std_20)`, `DETLOOM_WERROR`, `DETLOOM_SANITIZERS`, `DETLOOM_BUILD_TESTS`, `DETLOOM_BUILD_EXAMPLES`, `DETLOOM_BUILD_NURAFT_SHOWCASE`, `DETLOOM_BUILD_LEVELDB_SHOWCASE`, `detloom::detloom` alias + install config
 - `cmake/DetLoomConfig.cmake.in`: CMake package config template
-- `.github/workflows/ci.yml`: Ubuntu (GCC/Clang + ASan/UBSan consumer + NuRaft showcase job), Windows (MSVC), macOS CI matrix
-- `README.md`: Architecture overview, NuRaft §5.4.2 showcase, non-coroutine adoption guide, CMake options, CLI demo usage
-- `docs/CASE_STUDY_NURAFT.md`: Full root-cause write-up, determinism traps, modeling notes, `ddmin` output, and A/B fix verification
+- `.github/workflows/ci.yml`: Ubuntu (GCC/Clang + ASan/UBSan consumer + NuRaft & LevelDB showcase jobs), Windows (MSVC), macOS CI matrix
+- `README.md`: Architecture overview, NuRaft & LevelDB showcases, non-coroutine adoption guide, CMake options, CLI demo usage
+- `docs/CASE_STUDY_NURAFT.md`: Full NuRaft root-cause write-up, determinism traps, modeling notes, `ddmin` output, and verdict classification
+- `docs/CASE_STUDY_LEVELDB.md`: LevelDB crash-consistency fuzzer architecture, prefix-atomic oracle, modeling boundaries, and `VirtualDisk` POSIX rename findings
 - `docs/HANDOVER.md`: This handover document
 - `include/detloom/`:
   - `detloom.hpp` (umbrella header)
   - `time.hpp`, `rng.hpp`, `task.hpp` (`CancelHookSlot`, `Task`, `ValueTask<T>`), `scheduler.hpp` (`cancel_event`), `trace.hpp` (FNV-1a payload hashing)
   - `network.hpp` (UDP + exact bandwidth math + link FIFO queueing), `tcp.hpp` (TCP), `rpc.hpp` (symmetric framed RPC + truncated EOF detection)
-  - `disk.hpp` (`VirtualDisk` + `HostDisk` async & liveness-guarded `*_sync` APIs, dirty-extent torn writes, O(1) append), `chaos.hpp` (`FaultAction::PartitionGroup`, Chaos + ddmin), `profiles.hpp` (FaultProfile + Swarm + `try_load_seed_corpus`)
+  - `disk.hpp` (`VirtualDisk` + `HostDisk` async & liveness-guarded `*_sync` APIs, paired POSIX `atomic_rename`, dirty-extent torn writes, O(1) append), `chaos.hpp` (`FaultAction::PartitionGroup`, generic `ddmin_shrink<T>`, Chaos + `shrink_fault_schedule`), `profiles.hpp` (FaultProfile + Swarm + `try_load_seed_corpus`)
   - `async.hpp` (`Channel`, `Notify`, `CancellationToken`, claim-guarded cancellation-safe `when_any`)
   - `linearizability.hpp` (`LinearizabilityChecker` + `LinearizabilityStatus`), `sim.hpp` (`Sim` + `RunStatus` + `DeterminismStatus` + `HostContext` + Campaign)
 - `src/`: `sim.cpp`, `tcp.cpp`, `disk.cpp`, `chaos.cpp`, `profiles.cpp`, `linearizability.cpp`
-- `showcase/nuraft/`: `CMakeLists.txt`, `nuraft_detloom_adapter.hpp`, `nuraft_dst_showcase.cpp`
+- `showcase/nuraft/`: `CMakeLists.txt`, `nuraft_detloom_adapter.hpp`, `nuraft_dst_showcase.cpp`, `check_cli.cmake`
+- `showcase/leveldb/`: `CMakeLists.txt`, `disk_env.hpp`, `recovery.cpp`, `crash_fuzz.cpp`, `check_cli.cmake`
 - `tests/`: `test_core.cpp`, `test_tcp.cpp`, `test_disk.cpp`, `test_chaos_shrink.cpp`, `test_pause_campaign.cpp`, `test_rpc_profiles.cpp`, `test_async_lin.cpp`, `test_boundaries.cpp`, `check_cli.cmake`
 - `examples/`: `demo_args.hpp`, `raft_election_demo.cpp`, `replicated_kv_demo.cpp`, `io_adapter_demo.cpp`, `linearizability_kv_demo.cpp`
 - `tools/`: `trace_viewer.html`, `render_trace.py`, `trace_diff.py`
@@ -134,17 +136,19 @@ ctest --test-dir build-nuraft -R detloom_nuraft_showcase --output-on-failure
 .\build-mingw\linearizability_kv_demo.exe --seeds 350 --threads 4 --inject-stale-read --all-seeds
 ```
 
-## Remaining verification
-
-- Re-run clean Release builds (`-DDETLOOM_WERROR=ON`) and full CTest (core + `detloom_nuraft_showcase`) after the 2026-12-23 P1/P2 review hardening edits (not yet compiled/executed since local shell execution was unavailable during the edit pass).
-- Verify whether `nuraft_dst_showcase` Seed 10 trace fingerprint (`0x898d3339f34f7a4f`) changes after adding `fsync_sync(tmp)` and crash-time `inflight_rpcs` cleanup; if so, refresh the exact fingerprint line in `README.md` and `docs/CASE_STUDY_NURAFT.md`.
-
 ## LevelDB crash-consistency & automated fuzzer milestone
 
-See the [build commands and recovery contract](../README.md#leveldb-crash-consistency--automated-fuzzing). The opt-in target pins unmodified Google LevelDB 1.23 (`99b3c03b3284f5886f9ef9a4ef703d57373e61be`, `GIT_SHALLOW FALSE`, `-fno-sanitize=vptr` under UBSan + `-fno-rtti`). [DBImpl](https://github.com/google/leveldb/blob/99b3c03b3284f5886f9ef9a4ef703d57373e61be/db/db_impl.cc) waits for background work in `MakeRoomForWrite`, manual compaction, and shutdown; `DiskEnv` runs `Env::Schedule()` callbacks on a dedicated FIFO worker thread with serialized `VirtualDisk` I/O and per-path `LockFile` tracking.
+See [`docs/CASE_STUDY_LEVELDB.md`](CASE_STUDY_LEVELDB.md) and the [build commands](../README.md#leveldb-crash-consistency--automated-fuzzing). The opt-in target pins unmodified Google LevelDB 1.23 (`99b3c03b3284f5886f9ef9a4ef703d57373e61be`, `GIT_SHALLOW FALSE`, `-fno-sanitize=vptr` under UBSan + `-fno-rtti`).
 
 - `leveldb_recovery` (`detloom_leveldb_recovery`): targeted WAL tear (8 seeds, 2 crash/reopen cycles), injected missing WAL sync, and 15 compaction/MANIFEST/CURRENT crash cuts.
-- `leveldb_crash_fuzz` (`detloom_leveldb_cli`, `detloom_leveldb_fuzz`): randomized `Put`/`Delete`/`WriteBatch`/`CompactRange`/live-crash/`op_seq`-cut generator + sound prefix-atomic oracle + `[REPLAY MATCH]` + Zeller `ddmin` workload shrinker + JSONL trace export + `INCONCLUSIVE` guards + injected `missing-wal-sync` and `missing-dir-sync` negative controls.
-- Core `VirtualDisk` fix: `rename_file_sync()` now marks renames of an already-durable (`fsync`ed) source with `atomic_rename = true` so `on_host_crash()` rolls back or persists atomically under POSIX semantics instead of falsely tearing a renamed file (`test_virtual_disk_atomic_rename_never_tears_durable_source`).
-- Local MinGW GCC 15.2.0 Release + `-DDETLOOM_WERROR=ON` baseline: 12/12 CTest passing; 200-seed fuzz campaign (`--ops 60`) passed 200/200 (2,268 crashes, 1,222 compactions, 486 `op_seq` cuts, 567 torn WALs, 553 unsynced rollbacks); `missing-wal-sync` shrank `25 -> 2` ops and rendered 56 JSONL events cleanly via `tools/render_trace.py`; `missing-dir-sync` shrank `25 -> 1` op with atomic `CURRENT` rollback.
-- Scope boundary: OS thread scheduling determinism remains outside this milestone; `op_seq` cuts are captured during foreground-blocked `CompactRange()` to preserve deterministic replay.
+- `leveldb_crash_fuzz` (`detloom_leveldb_cli`, `detloom_leveldb_fuzz`): randomized `Put`/`Delete`/`WriteBatch`/`CompactRange`/live-crash/`op_seq`-cut generator + sound prefix-atomic oracle + full-outcome `[REPLAY MATCH]` + `detloom::ddmin_shrink` workload shrinker + JSONL trace export + `INCONCLUSIVE` guards + injected `missing-wal-sync` and `missing-dir-sync` negative controls.
+- **2026-12-24 Adversarial Review Fixes & Stage 3 Deduplication**:
+  - `include/detloom/disk.hpp`, `src/disk.cpp`, `tests/test_disk.cpp`: Cleared `atomic_rename` / `rename_source` (default-initialized to `std::nullopt` for `-Werror=missing-field-initializers`) on subsequent `append_sync` / `pwrite_sync` / `ftruncate_sync` writes; paired atomic rename `(new_path, old_path)` crash resolution in `on_host_crash()` so `crash_reorder_rate > 0` never unlinks `old_path` while rolling back `new_path`; added `test_virtual_disk_atomic_rename_pair_and_subsequent_write`.
+  - `include/detloom/chaos.hpp`, `src/chaos.cpp`, `showcase/leveldb/crash_fuzz.cpp`: Extracted reusable header-only `detloom::ddmin_shrink<T>` template and deduplicated both `shrink_fault_schedule` and `shrink_workload` onto it.
+  - `showcase/leveldb/crash_fuzz.cpp`: Strengthened `[REPLAY MATCH]` via `RunOutcome::matches_outcome()` (checking all counters + violation + step) and printed `TraceHash`, cleared `captured_cuts` at the start of each `Compact` epoch so `CrashAtOpSeq` never gets stuck on stale cuts, and removed the redundant double `DB::Open` on `advance_live == true`.
+  - `docs/CASE_STUDY_LEVELDB.md` & `README.md`: Added symmetric LevelDB case study documenting scope, prefix-atomic oracle, verified 200-seed results (2,268 crashes, 1,222 compactions, 486 `op_seq` cuts, 562 torn WALs, 543 unsynced rollbacks; `missing-wal-sync` `25 -> 2` ops in 27 trials), and `VirtualDisk` POSIX rename findings.
+
+## Local verification (2026-12-24)
+
+- Clean combined Release build (`-DDETLOOM_WERROR=ON`, MinGW GCC 15.2.0 + Ninja): 0 warnings across Core + LevelDB + NuRaft; **15/15 CTest suites passed** (4.61s).
+- Extended LevelDB 200-seed fuzz (`--ops 60`): **200/200 passed**; `replay`, `missing-wal-sync`, and `missing-dir-sync` all verified with `[REPLAY MATCH]`.

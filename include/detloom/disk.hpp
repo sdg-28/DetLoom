@@ -154,6 +154,7 @@ private:
         std::vector<DirtyRange> dirty_ranges; // modified byte extents for accurate pwrite torn writes
         bool full_rewrite = false;       // true for write_file/ftruncate/rename
         bool atomic_rename = false;      // true when renamed from an already-durable (fsynced) source
+        std::optional<std::string> rename_source = std::nullopt; // paired old_path for atomic rename crash grouping
     };
 
     Duration sample_io_latency();

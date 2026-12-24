@@ -1,5 +1,6 @@
 #include "disk_env.hpp"
 
+#include "detloom/chaos.hpp"
 #include "detloom/rng.hpp"
 #include "detloom/sim.hpp"
 #include "detloom/trace.hpp"
@@ -322,6 +323,16 @@ struct RunOutcome {
     uint64_t op_seq_cuts_tested = 0;
     uint64_t unsynced_rollbacks = 0;
     uint64_t trace_events = 0;
+    uint64_t trace_fingerprint = 0;
+
+    bool matches_outcome(const RunOutcome& o) const noexcept {
+        return ok == o.ok && inconclusive == o.inconclusive && violation == o.violation &&
+               failed_step == o.failed_step && synced_writes == o.synced_writes &&
+               unsynced_writes == o.unsynced_writes && crashes == o.crashes &&
+               compactions == o.compactions && torn_wals == o.torn_wals &&
+               op_seq_cuts_tested == o.op_seq_cuts_tested &&
+               unsynced_rollbacks == o.unsynced_rollbacks;
+    }
 };
 
 RunOutcome execute_workload(uint64_t seed,
@@ -410,10 +421,23 @@ RunOutcome execute_workload(uint64_t seed,
         sim.trace().record(step_t, TraceKind::HostCrash, "db", cut_label,
                            "torn=" + std::to_string(crashed_disk.stats().torn_writes - prev_torn));
 
-        auto restart_env = std::make_unique<DiskEnv>(crashed_disk);
-        restart_env->omit_wal_sync = omit_wal_sync;
-        restart_env->durable_metadata = durable_metadata;
-        auto [reopened, rs] = open_leveldb(*restart_env, false);
+        std::unique_ptr<DiskEnv> local_env;
+        DiskEnv* active_env = nullptr;
+        if (advance_live) {
+            live_disk = std::make_unique<VirtualDisk>(crashed_disk);
+            disk_env = std::make_unique<DiskEnv>(*live_disk);
+            disk_env->omit_wal_sync = omit_wal_sync;
+            disk_env->durable_metadata = durable_metadata;
+            attach_cut_observer(*disk_env);
+            active_env = disk_env.get();
+        } else {
+            local_env = std::make_unique<DiskEnv>(crashed_disk);
+            local_env->omit_wal_sync = omit_wal_sync;
+            local_env->durable_metadata = durable_metadata;
+            active_env = local_env.get();
+        }
+
+        auto [reopened, rs] = open_leveldb(*active_env, false);
         if (!rs.ok()) {
             out.ok = false;
             out.failed_step = step_idx;
@@ -466,10 +490,6 @@ RunOutcome execute_workload(uint64_t seed,
                            "/" + std::to_string(max_prefix));
 
         if (advance_live) {
-            reopened.reset();
-            restart_env->drain();
-            restart_env.reset();
-
             history.assign(1, history[*matched_prefix]);
             synced_idx = 0;
             {
@@ -478,22 +498,7 @@ RunOutcome execute_workload(uint64_t seed,
                 cur_latest_idx = 0;
                 captured_cuts.clear();
             }
-            live_disk = std::make_unique<VirtualDisk>(crashed_disk);
-
-            disk_env = std::make_unique<DiskEnv>(*live_disk);
-            disk_env->omit_wal_sync = omit_wal_sync;
-            disk_env->durable_metadata = durable_metadata;
-            attach_cut_observer(*disk_env);
-            auto [next_db, ns] = open_leveldb(*disk_env, false);
-            if (!ns.ok()) {
-                out.ok = false;
-                out.failed_step = step_idx;
-                out.violation = "CrashConsistencyViolation: second reopen failed: " + ns.ToString();
-                sim.trace().record(step_t, TraceKind::InvariantFail, "CrashConsistencyViolation",
-                                   cut_label, out.violation);
-                return false;
-            }
-            db = std::move(next_db);
+            db = std::move(reopened);
         }
         return true;
     };
@@ -537,6 +542,7 @@ RunOutcome execute_workload(uint64_t seed,
                 std::lock_guard lk(cut_mutex);
                 cur_synced_idx = synced_idx;
                 cur_latest_idx = history.size() - 1;
+                captured_cuts.clear(); // Refresh op_seq cuts for each compaction epoch.
                 capture_enabled = true;
             }
             db->CompactRange(nullptr, nullptr);
@@ -600,6 +606,7 @@ RunOutcome execute_workload(uint64_t seed,
     }
 
     out.trace_events = sim.trace().event_count();
+    out.trace_fingerprint = sim.trace().fingerprint();
     if (!trace_out_path.empty()) {
         if (!sim.trace().write_jsonl(trace_out_path)) {
             out.ok = false;
@@ -623,62 +630,23 @@ WorkloadShrinkResult shrink_workload(uint64_t seed,
                                      const std::string& mode) {
     WorkloadShrinkResult res;
     res.original_ops = failing_ops.size();
-    res.minimal_workload = failing_ops;
     res.outcome = execute_workload(seed, failing_ops, mode, false);
 
-    auto still_fails = [&](const std::vector<WorkloadOp>& cand, RunOutcome& cand_out) -> bool {
-        if (cand.empty()) return false;
-        ++res.trials;
-        cand_out = execute_workload(seed, cand, mode, false);
-        return !cand_out.ok && cand_out.violation.starts_with("CrashConsistencyViolation:");
-    };
-
-    size_t n = 2;
-    while (res.minimal_workload.size() >= 2) {
-        const size_t sz = res.minimal_workload.size();
-        const size_t chunk = (sz + n - 1) / n;
-        bool reduced = false;
-
-        // 1. Try subsets
-        for (size_t i = 0; i < sz; i += chunk) {
-            const size_t end = std::min(sz, i + chunk);
-            std::vector<WorkloadOp> sub(res.minimal_workload.begin() + static_cast<std::ptrdiff_t>(i),
-                                        res.minimal_workload.begin() + static_cast<std::ptrdiff_t>(end));
-            RunOutcome cand_out;
-            if (sub.size() < sz && still_fails(sub, cand_out)) {
-                res.minimal_workload = std::move(sub);
+    auto dd = detloom::ddmin_shrink(
+        failing_ops,
+        [&](const std::vector<WorkloadOp>& cand) -> bool {
+            if (cand.empty()) return false;
+            RunOutcome cand_out = execute_workload(seed, cand, mode, false);
+            if (!cand_out.ok && cand_out.violation.starts_with("CrashConsistencyViolation:")) {
                 res.outcome = std::move(cand_out);
-                n = 2;
-                reduced = true;
-                break;
+                return true;
             }
-        }
-        if (reduced) continue;
+            return false;
+        },
+        /*try_empty=*/false);
 
-        // 2. Try complements
-        for (size_t i = 0; i < sz; i += chunk) {
-            const size_t end = std::min(sz, i + chunk);
-            std::vector<WorkloadOp> comp;
-            comp.reserve(sz - (end - i));
-            comp.insert(comp.end(), res.minimal_workload.begin(),
-                        res.minimal_workload.begin() + static_cast<std::ptrdiff_t>(i));
-            comp.insert(comp.end(), res.minimal_workload.begin() + static_cast<std::ptrdiff_t>(end),
-                        res.minimal_workload.end());
-            RunOutcome cand_out;
-            if (!comp.empty() && still_fails(comp, cand_out)) {
-                res.minimal_workload = std::move(comp);
-                res.outcome = std::move(cand_out);
-                n = std::max<size_t>(n - 1, 2);
-                reduced = true;
-                break;
-            }
-        }
-        if (reduced) continue;
-
-        if (n >= sz) break;
-        n = std::min(sz, n * 2);
-    }
-
+    res.trials = dd.trials_run;
+    res.minimal_workload = std::move(dd.minimal);
     res.minimal_ops = res.minimal_workload.size();
     return res;
 }
@@ -705,8 +673,7 @@ int main(int argc, char** argv) {
             return 2;
         }
         RunOutcome r2 = execute_workload(opt.seed_start, ops, "fuzz", false);
-        const bool matched = (r1.ok == r2.ok && r1.inconclusive == r2.inconclusive &&
-                              r1.violation == r2.violation && r1.failed_step == r2.failed_step);
+        const bool matched = r1.matches_outcome(r2);
 
         std::cout << "=== DetLoom x LevelDB Replay (seed=" << opt.seed_start << ") ===\n"
                   << "  Synced writes: " << r1.synced_writes
@@ -715,6 +682,7 @@ int main(int argc, char** argv) {
                   << " | Crashes: " << r1.crashes
                   << " | OpSeq cuts: " << r1.op_seq_cuts_tested
                   << " | Torn WALs: " << r1.torn_wals << "\n"
+                  << "  TraceHash    : 0x" << std::hex << r1.trace_fingerprint << std::dec << "\n"
                   << "  Replay check : " << (matched ? "[REPLAY MATCH]" : "[REPLAY MISMATCH!]") << "\n";
         if (!r1.ok) {
             std::cout << "  VIOLATION @ step " << r1.failed_step << ": " << r1.violation << "\n";
@@ -805,9 +773,9 @@ int main(int argc, char** argv) {
     }
 
     RunOutcome replay_check = execute_workload(*fail_seed, fail_ops, opt.mode, false);
-    const bool verified = (!replay_check.ok && replay_check.violation == fail_outcome.violation &&
-                           replay_check.failed_step == fail_outcome.failed_step);
-    std::cout << "  Replay check : " << (verified ? "[REPLAY MATCH]" : "[REPLAY MISMATCH!]") << "\n";
+    const bool verified = (!replay_check.ok && replay_check.matches_outcome(fail_outcome));
+    std::cout << "  TraceHash    : 0x" << std::hex << fail_outcome.trace_fingerprint << std::dec << "\n"
+              << "  Replay check : " << (verified ? "[REPLAY MATCH]" : "[REPLAY MISMATCH!]") << "\n";
     if (!verified) return 3;
 
     std::vector<WorkloadOp> final_ops = fail_ops;
@@ -835,8 +803,7 @@ int main(int argc, char** argv) {
             std::cerr << final_run.violation << "\n";
             return 2;
         }
-        if (final_run.ok || final_run.violation != final_expected.violation ||
-            final_run.failed_step != final_expected.failed_step) {
+        if (final_run.ok || !final_run.matches_outcome(final_expected)) {
             std::cerr << "Final minimized workload replay mismatch\n";
             return 3;
         }

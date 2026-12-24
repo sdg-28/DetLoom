@@ -3,6 +3,8 @@
 #include "detloom/rng.hpp"
 #include "detloom/time.hpp"
 
+#include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <string>
@@ -100,6 +102,85 @@ struct ShrinkResult {
     uint64_t trace_fingerprint = 0;
     bool shrunk = false;
 };
+
+template <typename T>
+struct DdminResult {
+    std::vector<T> minimal;
+    size_t original_count = 0;
+    size_t trials_run = 0;
+    bool shrunk = false;
+};
+
+// Generic Zeller Delta Debugging (ddmin) minimizer over any vector<T>.
+// `still_fails(candidate)` must return true iff `candidate` reproduces the target failure.
+// Guarantees 1-minimality on exit.
+template <typename T, typename Pred>
+DdminResult<T> ddmin_shrink(const std::vector<T>& failing_input,
+                            Pred&& still_fails,
+                            bool try_empty = true) {
+    DdminResult<T> res;
+    res.original_count = failing_input.size();
+    std::vector<T> current = failing_input;
+
+    if (try_empty) {
+        ++res.trials_run;
+        std::vector<T> empty_cand;
+        if (still_fails(empty_cand)) {
+            res.minimal.clear();
+            res.shrunk = (res.original_count > 0);
+            return res;
+        }
+    }
+
+    size_t n = 2;
+    while (current.size() >= 2) {
+        const size_t chunk_size = (current.size() + n - 1) / n;
+        bool reduced = false;
+
+        // 1. Try each individual chunk (aggressive reduction).
+        for (size_t i = 0; i < current.size(); i += chunk_size) {
+            const size_t end = std::min(i + chunk_size, current.size());
+            std::vector<T> subset(current.begin() + static_cast<std::ptrdiff_t>(i),
+                                  current.begin() + static_cast<std::ptrdiff_t>(end));
+            ++res.trials_run;
+            if (still_fails(subset)) {
+                current = std::move(subset);
+                n = 2;
+                reduced = true;
+                break;
+            }
+        }
+        if (reduced) continue;
+
+        // 2. Try complements (skip when n == 2 since complements equal the 2 chunks above).
+        if (n > 2) {
+            for (size_t i = 0; i < current.size(); i += chunk_size) {
+                const size_t end = std::min(i + chunk_size, current.size());
+                std::vector<T> complement;
+                complement.reserve(current.size() - (end - i));
+                complement.insert(complement.end(), current.begin(),
+                                  current.begin() + static_cast<std::ptrdiff_t>(i));
+                complement.insert(complement.end(), current.begin() + static_cast<std::ptrdiff_t>(end),
+                                  current.end());
+                ++res.trials_run;
+                if (still_fails(complement)) {
+                    current = std::move(complement);
+                    n = std::max<size_t>(n - 1, 2);
+                    reduced = true;
+                    break;
+                }
+            }
+            if (reduced) continue;
+        }
+
+        if (n >= current.size()) break;
+        n = std::min(current.size(), n * 2);
+    }
+
+    res.minimal = std::move(current);
+    res.shrunk = (res.minimal.size() < res.original_count);
+    return res;
+}
 
 // Automatic failing-schedule minimizer using Zeller's Delta Debugging (ddmin).
 // Preserves the original invariant name (prefix before ':') when minimizing.
