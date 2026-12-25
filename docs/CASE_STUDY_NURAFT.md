@@ -230,7 +230,16 @@ Inspecting `eBay/NuRaft @ 063bb93e5d56200e75209c7651de39e44bfc2694` highlights t
 
 ---
 
-## 5. Improvements Fed Back Into DetLoom Core
+## 5. Jepsen-Style Client Linearizability Verification (`--mode linearizability` & `--mode stale-read`)
+
+Beyond internal Raft log-index safety (`RaftStateMachineSafety`), `showcase/nuraft/` wires DetLoom's Porcupine/Wing-Gong `LinearizabilityChecker` directly into three concurrent client coroutines issuing overlapping `Put`, quorum-replicated `Get` (`GET:<key>`), and atomic `Cas` (`CAS:<key>:<expected>:<new>`) operations against unmodified `eBay/NuRaft` (`max_append_size = 100`) under shifting quorum partitions, host pauses, and crashes:
+
+- **Quorum-linearizable reads (`--mode linearizability --seeds 100 --threads 4`)**: **100/100 seeds passed** with zero violations and zero search-limit timeouts, verifying **3,246 `Put`s, 3,961 quorum `Get`s, and 2,051 atomic `CAS` operations** (9,258 concurrent operations total).
+- **Unsafe local leader read negative control (`--mode stale-read --seeds 20 --expect-bug`)**: Serving `Get` directly from `KvStateMachine::local_get()` whenever `srv->is_leader()` returns true (a common production Raft mistake) is deterministically caught on **Seed 7** (`0xfb51b651cd1e6aff [REPLAY MATCH]`, `Linearizability: key 'k0' (113 ops)`), and `ddmin` shrinks the 10-event fault schedule down to **1 single partition** (`[0] 220.00ms partition_group {n3,n5} | {n1,n2,n4}`) in 16 trials.
+
+---
+
+## 6. Improvements Fed Back Into DetLoom Core
 
 Dogfooding DetLoom on NuRaft directly drove three core improvements:
 

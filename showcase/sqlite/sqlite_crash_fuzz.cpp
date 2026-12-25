@@ -32,7 +32,7 @@ using detloom::TraceKind;
 using detloom::VirtualDisk;
 
 struct FuzzOptions {
-    std::string mode = "fuzz";       // "fuzz" | "replay" | "missing-sync"
+    std::string mode = "fuzz";       // "fuzz" | "replay" | "missing-sync" | "wal-mvcc"
     std::string journal = "both";    // "delete" | "wal" | "both"
     uint64_t seed_start = 1;
     uint64_t num_seeds = 24;
@@ -46,7 +46,7 @@ void print_usage(const char* prog) {
     std::cout
         << "DetLoom SQLite 3 Automated VFS Crash-Consistency Fuzzer (Unmodified SQLite 3.49.1)\n\n"
         << "Usage: " << prog << " [options]\n"
-        << "  --mode <fuzz|replay|missing-sync>  Mode (default: fuzz)\n"
+        << "  --mode <fuzz|replay|missing-sync|wal-mvcc>  Mode (default: fuzz)\n"
         << "  --journal <delete|wal|both>        SQLite journal mode (default: both)\n"
         << "  --seed <N>                         Start/replay seed (default: 1)\n"
         << "  --seeds <N>                        Number of seeds (default: 24)\n"
@@ -82,7 +82,7 @@ bool parse_args(int argc, char** argv, FuzzOptions& opt) {
             print_usage(argv[0]);
             std::exit(0);
         } else if (arg == "--mode" && next_val(val)) {
-            if (val != "fuzz" && val != "replay" && val != "missing-sync") {
+            if (val != "fuzz" && val != "replay" && val != "missing-sync" && val != "wal-mvcc") {
                 std::cerr << "Invalid --mode: " << val << "\n";
                 return false;
             }
@@ -135,10 +135,12 @@ bool parse_args(int argc, char** argv, FuzzOptions& opt) {
 enum class SqlOpKind : uint8_t {
     TxnWrite,
     TxnRollback,
-    Maintenance, // WAL checkpoint(TRUNCATE) in WAL mode, VACUUM in DELETE mode
+    Maintenance, // WAL checkpoint(TRUNCATE/PASSIVE) in WAL mode, VACUUM in DELETE mode
     DiskFullTxn, // Transient ENOSPC (SQLITE_FULL) injection + post-abort crash atomicity check
     CrashLive,
-    CrashMidCommit
+    CrashMidCommit,
+    ReaderToggle, // wal-mvcc: open/close a concurrent WAL snapshot reader (0 or 1)
+    ReaderVerify  // wal-mvcc: verify active WAL snapshot reader still sees its exact pinned snapshot
 };
 
 struct RowMutation {
@@ -155,6 +157,7 @@ struct SqlOp {
     double enospc_rate = 0.0;
     uint32_t cut_selector = 0;
     uint32_t recovery_cut_selector = 0;
+    uint8_t reader_idx = 0;
 
     std::string describe() const {
         std::ostringstream oss;
@@ -190,6 +193,12 @@ struct SqlOp {
                 oss << "crash_live(torn=" << std::fixed << std::setprecision(2) << torn_write_rate
                     << ", reorder=" << crash_reorder_rate << ")";
                 break;
+            case SqlOpKind::ReaderToggle:
+                oss << "reader_toggle(r" << static_cast<unsigned>(reader_idx) << ")";
+                break;
+            case SqlOpKind::ReaderVerify:
+                oss << "reader_verify(r" << static_cast<unsigned>(reader_idx) << ")";
+                break;
         }
         return oss.str();
     }
@@ -206,7 +215,7 @@ std::string make_sql_val(uint64_t seq, size_t len) {
     return out;
 }
 
-std::vector<SqlOp> generate_workload(uint64_t seed, size_t num_ops) {
+std::vector<SqlOp> generate_workload(uint64_t seed, size_t num_ops, bool wal_mvcc = false) {
     Rng rng(seed ^ 0x517CC1B727220A95ULL);
     std::vector<SqlOp> ops;
     ops.reserve(num_ops + 1);
@@ -227,6 +236,26 @@ std::vector<SqlOp> generate_workload(uint64_t seed, size_t num_ops) {
     for (size_t i = 0; i < num_ops; ++i) {
         SqlOp op;
         const uint64_t roll = rng.range_u64(0, 99);
+        if (wal_mvcc) {
+            if (roll < 34) {
+                op.kind = SqlOpKind::TxnWrite;
+                op.mutations = rand_mutations(1, 3);
+            } else if (roll < 56) {
+                op.kind = SqlOpKind::ReaderToggle;
+                op.reader_idx = static_cast<uint8_t>(rng.range_u64(0, 1));
+            } else if (roll < 74) {
+                op.kind = SqlOpKind::ReaderVerify;
+                op.reader_idx = static_cast<uint8_t>(rng.range_u64(0, 1));
+            } else if (roll < 86) {
+                op.kind = SqlOpKind::Maintenance;
+            } else {
+                op.kind = SqlOpKind::CrashLive;
+                op.torn_write_rate = 1.0;
+                op.crash_reorder_rate = rng.chance(0.65) ? 0.5 : 0.0;
+            }
+            ops.push_back(std::move(op));
+            continue;
+        }
         if (roll < 38) {
             op.kind = SqlOpKind::TxnWrite;
             op.mutations = rand_mutations(1, 3);
@@ -407,6 +436,8 @@ struct RunOutcome {
     uint64_t mid_commit_cuts = 0;
     uint64_t double_crashes = 0;
     uint64_t enospc_aborts = 0;
+    uint64_t mvcc_snapshots = 0;
+    uint64_t mvcc_checks = 0;
     uint64_t torn_writes = 0;
     uint64_t trace_events = 0;
     uint64_t trace_fingerprint = 0;
@@ -417,6 +448,7 @@ struct RunOutcome {
                rolled_back_txns == o.rolled_back_txns && maintenance_ops == o.maintenance_ops &&
                crashes == o.crashes && mid_commit_cuts == o.mid_commit_cuts &&
                double_crashes == o.double_crashes && enospc_aborts == o.enospc_aborts &&
+               mvcc_snapshots == o.mvcc_snapshots && mvcc_checks == o.mvcc_checks &&
                torn_writes == o.torn_writes && trace_fingerprint == o.trace_fingerprint;
     }
 };
@@ -433,7 +465,8 @@ RunOutcome execute_workload(uint64_t seed,
                             bool record_trace,
                             const std::string& trace_out_path = {}) {
     RunOutcome out;
-    out.journal_used = select_journal_for_seed(journal_pref, seed);
+    const bool wal_mvcc = (mode == "wal-mvcc");
+    out.journal_used = wal_mvcc ? "wal" : select_journal_for_seed(journal_pref, seed);
     const bool use_wal = (out.journal_used == "wal");
     const bool omit_fsync = (mode == "missing-sync");
 
@@ -484,6 +517,28 @@ RunOutcome execute_workload(uint64_t seed,
         return out;
     }
 
+    // Concurrent WAL snapshot reader connections (used in --mode wal-mvcc).
+    SqliteHandle readers[2];
+    bool reader_active[2] = {false, false};
+    KvMap reader_snap[2];
+
+    auto open_mvcc_readers = [&](const char* vname) -> std::optional<std::string> {
+        if (!wal_mvcc) return std::nullopt;
+        for (int r = 0; r < 2; ++r) {
+            reader_active[r] = false;
+            reader_snap[r].clear();
+            auto [rh, rerr] = open_db(vname, false);
+            if (rerr) return rerr;
+            readers[r] = std::move(rh);
+        }
+        return std::nullopt;
+    };
+    if (auto rerr = open_mvcc_readers(vfs->name())) {
+        out.ok = false;
+        out.violation = "AdapterError: initial MVCC reader open failed: " + *rerr;
+        return out;
+    }
+
     KvMap committed_kv;
 
     auto verify_crash_image = [&](auto& self_fn,
@@ -519,6 +574,11 @@ RunOutcome execute_workload(uint64_t seed,
         DetLoomSqliteVfs* active_vfs = nullptr;
         if (advance_live) {
             if (vfs) vfs->dead_process = true;
+            for (int r = 0; r < 2; ++r) {
+                readers[r] = SqliteHandle{};
+                reader_active[r] = false;
+                reader_snap[r].clear();
+            }
             db = SqliteHandle{};
             vfs.reset();
             live_disk = std::make_unique<VirtualDisk>(crashed_disk);
@@ -600,6 +660,13 @@ RunOutcome execute_workload(uint64_t seed,
         }
         if (advance_live) {
             db = std::move(reopened);
+            if (auto mvcc_err = open_mvcc_readers(active_vfs->name())) {
+                out.ok = false;
+                out.failed_step = step_idx;
+                out.violation = "SqliteCrashViolation: MVCC reader reopen failed after " +
+                                cut_label + ": " + *mvcc_err;
+                return false;
+            }
         }
 
         if (test_double_crash && !advance_live && !recovery_cuts.empty()) {
@@ -641,7 +708,11 @@ RunOutcome execute_workload(uint64_t seed,
             }
             ++out.rolled_back_txns;
         } else if (op.kind == SqlOpKind::Maintenance) {
-            const char* msql = use_wal ? "PRAGMA wal_checkpoint(TRUNCATE);" : "VACUUM;";
+            const bool any_reader = wal_mvcc && (reader_active[0] || reader_active[1]);
+            const char* msql = use_wal
+                                   ? (any_reader ? "PRAGMA wal_checkpoint(PASSIVE);"
+                                                 : "PRAGMA wal_checkpoint(TRUNCATE);")
+                                   : "VACUUM;";
             if (auto err = exec_sql(db.db, msql)) {
                 out.ok = false;
                 out.failed_step = step;
@@ -649,6 +720,91 @@ RunOutcome execute_workload(uint64_t seed,
                 break;
             }
             ++out.maintenance_ops;
+            // After checkpointing while WAL readers hold pinned read-marks, immediately verify
+            // that checkpoint did not clobber any active reader's MVCC snapshot.
+            if (wal_mvcc) {
+                bool mvcc_ok = true;
+                for (int r = 0; r < 2; ++r) {
+                    if (!reader_active[r]) continue;
+                    auto [qerr, actual] = read_all_kv(readers[r].db);
+                    ++out.mvcc_checks;
+                    if (qerr || actual != reader_snap[r]) {
+                        out.ok = false;
+                        out.failed_step = step;
+                        out.violation = "SqliteCrashViolation: MVCC snapshot violated after checkpoint on r" +
+                                        std::to_string(r) + ": " +
+                                        (qerr ? *qerr : summarize_diff(reader_snap[r], actual));
+                        sim.trace().record(step_t, TraceKind::InvariantFail, "SqliteCrashViolation",
+                                           "mvcc_checkpoint", out.violation);
+                        mvcc_ok = false;
+                        break;
+                    }
+                }
+                if (!mvcc_ok) break;
+            }
+        } else if (op.kind == SqlOpKind::ReaderToggle) {
+            const int r = static_cast<int>(op.reader_idx & 1U);
+            if (!reader_active[r]) {
+                if (auto err = exec_sql(readers[r].db, "BEGIN DEFERRED;")) {
+                    out.ok = false;
+                    out.failed_step = step;
+                    out.violation = "AdapterError: MVCC reader BEGIN failed: " + *err;
+                    break;
+                }
+                // Issue a read to actually acquire SQLite's WAL read-mark in -shm.
+                auto [qerr, snap] = read_all_kv(readers[r].db);
+                if (qerr || snap != committed_kv) {
+                    out.ok = false;
+                    out.failed_step = step;
+                    out.violation = "SqliteCrashViolation: MVCC initial snapshot mismatch on r" +
+                                    std::to_string(r) + ": " +
+                                    (qerr ? *qerr : summarize_diff(committed_kv, snap));
+                    sim.trace().record(step_t, TraceKind::InvariantFail, "SqliteCrashViolation",
+                                       "mvcc_open", out.violation);
+                    break;
+                }
+                reader_snap[r] = std::move(snap);
+                reader_active[r] = true;
+                ++out.mvcc_snapshots;
+                ++out.mvcc_checks;
+            } else {
+                auto [qerr, actual] = read_all_kv(readers[r].db);
+                ++out.mvcc_checks;
+                if (qerr || actual != reader_snap[r]) {
+                    out.ok = false;
+                    out.failed_step = step;
+                    out.violation = "SqliteCrashViolation: MVCC snapshot mismatch on r" +
+                                    std::to_string(r) + " before close: " +
+                                    (qerr ? *qerr : summarize_diff(reader_snap[r], actual));
+                    sim.trace().record(step_t, TraceKind::InvariantFail, "SqliteCrashViolation",
+                                       "mvcc_close", out.violation);
+                    break;
+                }
+                if (auto err = exec_sql(readers[r].db, "COMMIT;")) {
+                    out.ok = false;
+                    out.failed_step = step;
+                    out.violation = "AdapterError: MVCC reader COMMIT failed: " + *err;
+                    break;
+                }
+                reader_active[r] = false;
+                reader_snap[r].clear();
+            }
+        } else if (op.kind == SqlOpKind::ReaderVerify) {
+            const int r = static_cast<int>(op.reader_idx & 1U);
+            if (reader_active[r]) {
+                auto [qerr, actual] = read_all_kv(readers[r].db);
+                ++out.mvcc_checks;
+                if (qerr || actual != reader_snap[r]) {
+                    out.ok = false;
+                    out.failed_step = step;
+                    out.violation = "SqliteCrashViolation: MVCC snapshot isolation violated on r" +
+                                    std::to_string(r) + ": " +
+                                    (qerr ? *qerr : summarize_diff(reader_snap[r], actual));
+                    sim.trace().record(step_t, TraceKind::InvariantFail, "SqliteCrashViolation",
+                                       "mvcc_verify", out.violation);
+                    break;
+                }
+            }
         } else if (op.kind == SqlOpKind::DiskFullTxn) {
             const KvMap pre_kv = committed_kv;
             const KvMap post_kv = apply_mutations(pre_kv, op.mutations);
@@ -731,10 +887,14 @@ RunOutcome execute_workload(uint64_t seed,
         }
     }
 
+    for (int r = 0; r < 2; ++r) {
+        readers[r] = SqliteHandle{};
+    }
     db = SqliteHandle{};
     vfs.reset();
 
-    if (out.ok && (out.committed_txns == 0 || out.crashes == 0)) {
+    if (out.ok && (out.committed_txns == 0 || out.crashes == 0 ||
+                   (wal_mvcc && (out.mvcc_snapshots == 0 || out.mvcc_checks == 0)))) {
         out.inconclusive = true;
         out.inconclusive_reason = "insufficient workload coverage (committed_txns=" +
                                   std::to_string(out.committed_txns) + ", crashes=" +
@@ -817,6 +977,8 @@ int main(int argc, char** argv) {
     uint64_t total_mid_cuts = 0;
     uint64_t total_double_crashes = 0;
     uint64_t total_enospc_aborts = 0;
+    uint64_t total_mvcc_snaps = 0;
+    uint64_t total_mvcc_checks = 0;
     uint64_t total_torn = 0;
 
     std::optional<uint64_t> fail_seed;
@@ -825,13 +987,15 @@ int main(int argc, char** argv) {
 
     for (uint64_t i = 0; i < opt.num_seeds; ++i) {
         const uint64_t seed = opt.seed_start + i;
-        auto ops = generate_workload(seed, opt.num_ops);
+        auto ops = generate_workload(seed, opt.num_ops, opt.mode == "wal-mvcc");
         RunOutcome r = execute_workload(seed, ops, opt.mode, opt.journal, false);
         total_txns += r.committed_txns;
         total_crashes += r.crashes;
         total_mid_cuts += r.mid_commit_cuts;
         total_double_crashes += r.double_crashes;
         total_enospc_aborts += r.enospc_aborts;
+        total_mvcc_snaps += r.mvcc_snapshots;
+        total_mvcc_checks += r.mvcc_checks;
         total_torn += r.torn_writes;
 
         if (!r.ok) {
@@ -855,8 +1019,12 @@ int main(int argc, char** argv) {
               << " crashes=" << total_crashes
               << " mid_commit_cuts=" << total_mid_cuts
               << " double_crashes=" << total_double_crashes
-              << " enospc_aborts=" << total_enospc_aborts
-              << " torn_writes=" << total_torn << "\n";
+              << " enospc_aborts=" << total_enospc_aborts;
+    if (opt.mode == "wal-mvcc") {
+        std::cout << " mvcc_snapshots=" << total_mvcc_snaps
+                  << " mvcc_checks=" << total_mvcc_checks;
+    }
+    std::cout << " torn_writes=" << total_torn << "\n";
 
     if (!fail_seed.has_value()) {
         if (inconclusive > 0 || total_crashes == 0) {

@@ -1,4 +1,5 @@
 #include "nuraft_detloom_adapter.hpp"
+#include "detloom/linearizability.hpp"
 
 #include <charconv>
 #include <cmath>
@@ -21,17 +22,19 @@ using namespace detloom_nuraft;
 namespace {
 
 struct ShowcaseOptions {
-    std::string mode = "chaos"; // "chaos" | "replay" | "missing-fsync" | "snapshot-chaos" | "membership-chaos"
+    std::string mode = "chaos"; // "chaos" | "replay" | "missing-fsync" | "snapshot-chaos" | "membership-chaos" | "linearizability" | "stale-read"
     uint64_t seed_start = 1;
     uint64_t num_seeds = 40;
     size_t threads = 1;
     int32_t nodes = 5;
     int32_t max_append_size = 1;
+    bool max_append_size_set = false;
     int32_t snapshot_distance = 0;
     bool snapshot_distance_set = false;
     double disk_io_error_rate = 0.0;
     double disk_enospc_rate = 0.0;
     int64_t duration_ms = 8000;
+    bool duration_ms_set = false;
     bool shrink = true;
     bool expect_bug = false;
     bool verbose = false;
@@ -42,7 +45,8 @@ void print_usage(const char* prog) {
     std::cout
         << "DetLoom Real-World Showcase: Unmodified eBay/NuRaft Deterministic Simulation\n\n"
         << "Usage: " << prog << " [options]\n"
-        << "  --mode <chaos|replay|missing-fsync|snapshot-chaos|membership-chaos>  Execution mode (default: chaos)\n"
+        << "  --mode <chaos|replay|missing-fsync|snapshot-chaos|membership-chaos|linearizability|stale-read>\n"
+        << "                                       Execution mode (default: chaos)\n"
         << "  --seed <N>                           Starting seed / replay seed (default: 1)\n"
         << "  --seeds <N>                          Number of seeds in campaign (default: 40)\n"
         << "  --threads <N>                        Worker threads for campaign (default: 1)\n"
@@ -99,9 +103,10 @@ bool parse_args(int argc, char** argv, ShowcaseOptions& opt) {
             std::exit(0);
         } else if (arg == "--mode" && next_val(val)) {
             if (val != "chaos" && val != "replay" && val != "missing-fsync" &&
-                val != "snapshot-chaos" && val != "membership-chaos") {
+                val != "snapshot-chaos" && val != "membership-chaos" &&
+                val != "linearizability" && val != "stale-read") {
                 std::cerr << "Invalid --mode: " << val
-                          << " (expected chaos, replay, missing-fsync, snapshot-chaos, or membership-chaos)\n";
+                          << " (expected chaos, replay, missing-fsync, snapshot-chaos, membership-chaos, linearizability, or stale-read)\n";
                 return false;
             }
             opt.mode = std::string(val);
@@ -132,6 +137,7 @@ bool parse_args(int argc, char** argv, ShowcaseOptions& opt) {
                 std::cerr << "Invalid --max-append-size value (must be >= 1): " << val << "\n";
                 return false;
             }
+            opt.max_append_size_set = true;
         } else if (arg == "--snapshot-distance" && next_val(val)) {
             if (!parse_int_strict(val, opt.snapshot_distance) || opt.snapshot_distance < 0) {
                 std::cerr << "Invalid --snapshot-distance value (must be >= 0): " << val << "\n";
@@ -153,6 +159,7 @@ bool parse_args(int argc, char** argv, ShowcaseOptions& opt) {
                 std::cerr << "Invalid --duration-ms value (must be >= 1): " << val << "\n";
                 return false;
             }
+            opt.duration_ms_set = true;
         } else if (arg == "--no-shrink") {
             opt.shrink = false;
         } else if (arg == "--expect-bug") {
@@ -173,6 +180,10 @@ bool parse_args(int argc, char** argv, ShowcaseOptions& opt) {
     if ((opt.mode == "snapshot-chaos" || opt.mode == "membership-chaos") && !opt.snapshot_distance_set) {
         opt.snapshot_distance = 10;
     }
+    if (opt.mode == "linearizability" || opt.mode == "stale-read") {
+        if (!opt.max_append_size_set) opt.max_append_size = 100;
+        if (!opt.duration_ms_set) opt.duration_ms = 4000;
+    }
     if (opt.num_seeds - 1 > std::numeric_limits<uint64_t>::max() - opt.seed_start ||
         opt.num_seeds > std::vector<uint64_t>{}.max_size() ||
         opt.duration_ms > std::numeric_limits<int64_t>::max() / 1'000'000 ||
@@ -187,7 +198,193 @@ bool expected_failure(std::string_view reason) {
     return reason.starts_with("RaftStateMachineSafety:") ||
            reason.starts_with("RaftSnapshotSafety:") ||
            reason.starts_with("RaftElectionSafety:") ||
-           reason.starts_with("NuRaftFatalExit:");
+           reason.starts_with("NuRaftFatalExit:") ||
+           reason.starts_with("Linearizability:");
+}
+
+// Jepsen-style concurrent KV client driver (Put / quorum Get / atomic CAS, or unsafe local leader Get).
+Task linearizability_client_driver(HostContext& ctx,
+                                   std::shared_ptr<ClusterEnv> env,
+                                   std::shared_ptr<LinearizabilityChecker> checker,
+                                   uint32_t client_idx,
+                                   bool stale_local_read) {
+    uint64_t op_seq = 1;
+    std::string last_seen_k0;
+    std::string last_seen_k1;
+    while (ctx.is_alive()) {
+        co_await ctx.sleep(Duration::milliseconds(
+            static_cast<int64_t>(ctx.rng().range_u64(45, 95))));
+        if (!ctx.is_alive()) break;
+
+        // Collect all nodes currently believing they are leader (in partitions, both old & new leaders exist).
+        std::vector<int32_t> leaders;
+        for (const auto& [nid, srv] : env->active_servers) {
+            if (srv && srv->is_leader()) leaders.push_back(nid);
+        }
+        if (leaders.empty()) continue;
+
+        const int32_t target_id = leaders[static_cast<size_t>(
+            ctx.rng().range_u64(0, leaders.size() - 1))];
+        auto srv_it = env->active_servers.find(target_id);
+        if (srv_it == env->active_servers.end() || !srv_it->second) continue;
+        auto srv = srv_it->second;
+
+        const std::string key = ctx.rng().chance(0.5) ? "k0" : "k1";
+        std::string& last_seen = (key == "k0") ? last_seen_k0 : last_seen_k1;
+        const uint64_t roll = ctx.rng().range_u64(0, 99);
+
+        if (roll < 42) {
+            // Get operation: quorum-replicated "GET:<key>" vs unsafe local leader read.
+            if (stale_local_read) {
+                auto sm_it = env->active_state_machines.find(target_id);
+                if (sm_it == env->active_state_machines.end() || !sm_it->second) continue;
+                const uint64_t oid = checker->begin_op(KvOpKind::Get, key, {}, env->sim.now());
+                const std::string val = sm_it->second->local_get(key);
+                checker->finish_op(oid, val, env->sim.now());
+                last_seen = val;
+                ++env->total_lin_gets_completed;
+                env->sim.mark_reached("nuraft_lin_get");
+                env->sim.trace().record(
+                    env->sim.now(), TraceKind::Note, ctx.name(),
+                    "n" + std::to_string(target_id), "LOCAL_GET " + key + "->" + val);
+                continue;
+            }
+
+            const std::string cmd = "GET:" + key;
+            auto buf = nuraft::buffer::alloc(cmd.size());
+            std::memcpy(buf->data_begin(), cmd.data(), cmd.size());
+            buf->pos(0);
+            std::vector<nuraft::ptr<nuraft::buffer>> batch{buf};
+
+            const uint64_t oid = checker->begin_op(KvOpKind::Get, key, {}, env->sim.now());
+            auto done = std::make_shared<Notify>(ctx.scheduler(), ctx.name(), ctx.alive_flag());
+            auto finished = std::make_shared<bool>(false);
+            auto observed = std::make_shared<std::string>();
+            nuraft::ptr<nuraft::cmd_result<nuraft::ptr<nuraft::buffer>>> res;
+            try {
+                res = srv->append_entries(batch);
+            } catch (const NuRaftSystemExitException&) {
+                co_return;
+            }
+            if (res) {
+                res->when_ready(
+                    [env, checker, oid, done, finished, observed, key, target_id, cname = ctx.name()](
+                        nuraft::cmd_result<nuraft::ptr<nuraft::buffer>>& r,
+                        nuraft::ptr<std::exception>& err) {
+                        if (*finished) return;
+                        if (!err && r.get_accepted() &&
+                            r.get_result_code() == nuraft::cmd_result_code::OK && r.get()) {
+                            auto rbuf = r.get();
+                            std::string val;
+                            if (rbuf->size() > 1) {
+                                val.assign(reinterpret_cast<const char*>(rbuf->data_begin() + 1),
+                                           rbuf->size() - 1);
+                            }
+                            *finished = true;
+                            *observed = val;
+                            checker->finish_op(oid, val, env->sim.now());
+                            ++env->total_lin_gets_completed;
+                            env->sim.mark_reached("nuraft_lin_get");
+                            env->sim.trace().record(
+                                env->sim.now(), TraceKind::Note, cname,
+                                "n" + std::to_string(target_id), "QUORUM_GET " + key + "->" + val);
+                            done->notify_one();
+                        }
+                    });
+            }
+            (void)co_await when_any(ctx, done->wait(), ctx.sleep(Duration::milliseconds(160)));
+            if (*finished) last_seen = *observed;
+        } else if (roll < 78) {
+            // Put operation replicated via Raft log.
+            const std::string val = "c" + std::to_string(client_idx) + "_" + std::to_string(op_seq++);
+            const std::string cmd = key + "=" + val;
+            auto buf = nuraft::buffer::alloc(cmd.size());
+            std::memcpy(buf->data_begin(), cmd.data(), cmd.size());
+            buf->pos(0);
+            std::vector<nuraft::ptr<nuraft::buffer>> batch{buf};
+
+            const uint64_t oid = checker->begin_op(KvOpKind::Put, key, val, env->sim.now());
+            auto done = std::make_shared<Notify>(ctx.scheduler(), ctx.name(), ctx.alive_flag());
+            auto finished = std::make_shared<bool>(false);
+            nuraft::ptr<nuraft::cmd_result<nuraft::ptr<nuraft::buffer>>> res;
+            try {
+                res = srv->append_entries(batch);
+            } catch (const NuRaftSystemExitException&) {
+                co_return;
+            }
+            ++env->total_client_writes_submitted;
+            if (res) {
+                res->when_ready(
+                    [env, checker, oid, done, finished, cmd, target_id, cname = ctx.name()](
+                        nuraft::cmd_result<nuraft::ptr<nuraft::buffer>>& r,
+                        nuraft::ptr<std::exception>& err) {
+                        if (*finished) return;
+                        if (!err && r.get_accepted() &&
+                            r.get_result_code() == nuraft::cmd_result_code::OK) {
+                            *finished = true;
+                            checker->finish_op(oid, {}, env->sim.now());
+                            ++env->total_client_writes_acked;
+                            ++env->total_lin_puts_completed;
+                            env->sim.mark_reached("nuraft_lin_put");
+                            env->sim.trace().record(
+                                env->sim.now(), TraceKind::Note, cname,
+                                "n" + std::to_string(target_id), "PUT_OK " + cmd);
+                            done->notify_one();
+                        }
+                    });
+            }
+            (void)co_await when_any(ctx, done->wait(), ctx.sleep(Duration::milliseconds(160)));
+            if (*finished) last_seen = val;
+        } else {
+            // Atomic CAS operation replicated via Raft log.
+            const std::string new_val = "cas" + std::to_string(client_idx) + "_" + std::to_string(op_seq++);
+            const std::string exp_val = last_seen;
+            const std::string cmd = "CAS:" + key + ":" + exp_val + ":" + new_val;
+            auto buf = nuraft::buffer::alloc(cmd.size());
+            std::memcpy(buf->data_begin(), cmd.data(), cmd.size());
+            buf->pos(0);
+            std::vector<nuraft::ptr<nuraft::buffer>> batch{buf};
+
+            const uint64_t oid = checker->begin_op(KvOpKind::Cas, key, exp_val, env->sim.now(), new_val);
+            auto done = std::make_shared<Notify>(ctx.scheduler(), ctx.name(), ctx.alive_flag());
+            auto finished = std::make_shared<bool>(false);
+            auto ok_cas = std::make_shared<bool>(false);
+            nuraft::ptr<nuraft::cmd_result<nuraft::ptr<nuraft::buffer>>> res;
+            try {
+                res = srv->append_entries(batch);
+            } catch (const NuRaftSystemExitException&) {
+                co_return;
+            }
+            ++env->total_client_writes_submitted;
+            if (res) {
+                res->when_ready(
+                    [env, checker, oid, done, finished, ok_cas, key, target_id, cname = ctx.name()](
+                        nuraft::cmd_result<nuraft::ptr<nuraft::buffer>>& r,
+                        nuraft::ptr<std::exception>& err) {
+                        if (*finished) return;
+                        if (!err && r.get_accepted() &&
+                            r.get_result_code() == nuraft::cmd_result_code::OK && r.get()) {
+                            auto rbuf = r.get();
+                            std::string out_s(reinterpret_cast<const char*>(rbuf->data_begin()),
+                                              rbuf->size());
+                            *finished = true;
+                            *ok_cas = (out_s == "OK");
+                            checker->finish_op(oid, out_s, env->sim.now());
+                            ++env->total_client_writes_acked;
+                            ++env->total_lin_cas_completed;
+                            env->sim.mark_reached("nuraft_lin_cas");
+                            env->sim.trace().record(
+                                env->sim.now(), TraceKind::Note, cname,
+                                "n" + std::to_string(target_id), "CAS_" + out_s + " " + key);
+                            done->notify_one();
+                        }
+                    });
+            }
+            (void)co_await when_any(ctx, done->wait(), ctx.sleep(Duration::milliseconds(160)));
+            if (*finished && *ok_cas) last_seen = new_val;
+        }
+    }
+    co_return;
 }
 
 Task client_workload_driver(HostContext& ctx, std::shared_ptr<ClusterEnv> env) {
@@ -548,9 +745,23 @@ std::shared_ptr<ClusterEnv> setup_nuraft_scenario(Sim& sim,
         });
     }
 
-    sim.register_host("client", [env](HostContext& ctx) {
-        return client_workload_driver(ctx, env);
-    });
+    const bool lin_mode = (opt.mode == "linearizability" || opt.mode == "stale-read");
+    const bool stale_local_read = (opt.mode == "stale-read");
+    std::shared_ptr<LinearizabilityChecker> lin_checker;
+    if (lin_mode) {
+        lin_checker = std::make_shared<LinearizabilityChecker>();
+        for (uint32_t c = 0; c < 3; ++c) {
+            sim.register_host("client" + std::to_string(c),
+                              [env, lin_checker, c, stale_local_read](HostContext& ctx) {
+                                  return linearizability_client_driver(
+                                      ctx, env, lin_checker, c, stale_local_read);
+                              });
+        }
+    } else {
+        sim.register_host("client", [env](HostContext& ctx) {
+            return client_workload_driver(ctx, env);
+        });
+    }
     if (membership_mode) {
         const int32_t total_nodes = opt.nodes;
         sim.register_host("reconfig", [env, total_nodes](HostContext& ctx) {
@@ -560,6 +771,10 @@ std::shared_ptr<ClusterEnv> setup_nuraft_scenario(Sim& sim,
 
     sim.expect_sometimes("nuraft_leader_elected");
     sim.expect_sometimes("nuraft_app_commit");
+    if (lin_mode) {
+        sim.expect_sometimes("nuraft_lin_put");
+        sim.expect_sometimes("nuraft_lin_get");
+    }
     if (opt.mode == "snapshot-chaos" && opt.snapshot_distance > 0) {
         sim.expect_sometimes("nuraft_snapshot_created");
         sim.expect_sometimes("nuraft_snapshot_applied");
@@ -579,6 +794,25 @@ std::shared_ptr<ClusterEnv> setup_nuraft_scenario(Sim& sim,
     sim.add_invariant("RaftSnapshotSafety", [env](const Sim&) -> std::optional<std::string> {
         return env->snapshot_violation;
     });
+
+    if (lin_mode) {
+        sim.add_final_invariant("Linearizability", [env, lin_checker](Sim& run) -> std::optional<std::string> {
+            if (env->total_lin_puts_completed == 0 || env->total_lin_gets_completed == 0) {
+                run.mark_inconclusive("insufficient linearizability ops");
+                return std::nullopt;
+            }
+            const auto res = lin_checker->check();
+            if (res.status == LinearizabilityStatus::Violated) {
+                return "key '" + res.failing_key + "' (" + std::to_string(res.ops_checked) +
+                       " ops): " + res.reason;
+            }
+            if (res.status == LinearizabilityStatus::Unknown) {
+                run.mark_inconclusive("linearizability search limit exceeded on key '" +
+                                      res.failing_key + "'");
+            }
+            return std::nullopt;
+        });
+    }
 
     const bool expect_disk_faults = (opt.disk_io_error_rate > 0.0 || opt.disk_enospc_rate > 0.0);
     sim.add_final_invariant("Workload", [env, expect_disk_faults](Sim& run) -> std::optional<std::string> {
@@ -707,6 +941,17 @@ int main(int argc, char** argv) {
                   << (add_it != summary.coverage_counts.end() ? add_it->second : 0)
                   << " | removed="
                   << (rem_it != summary.coverage_counts.end() ? rem_it->second : 0) << "\n";
+    }
+    if (opt.mode == "linearizability" || opt.mode == "stale-read") {
+        auto put_it = summary.coverage_counts.find("nuraft_lin_put");
+        auto get_it = summary.coverage_counts.find("nuraft_lin_get");
+        auto cas_it = summary.coverage_counts.find("nuraft_lin_cas");
+        std::cout << "  Linearizability  : puts="
+                  << (put_it != summary.coverage_counts.end() ? put_it->second : 0)
+                  << " | gets="
+                  << (get_it != summary.coverage_counts.end() ? get_it->second : 0)
+                  << " | cas="
+                  << (cas_it != summary.coverage_counts.end() ? cas_it->second : 0) << "\n";
     }
 
     if (!summary.determinism_ok) {

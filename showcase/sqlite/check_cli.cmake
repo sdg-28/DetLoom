@@ -59,3 +59,9 @@ check_cli(0 "No SQLite crash-consistency violations found" --mode fuzz --journal
 if(NOT output MATCHES "double_crashes=[1-9]" OR NOT output MATCHES "enospc_aborts=[1-9]")
     message(FATAL_ERROR "Expected non-zero double_crashes and enospc_aborts coverage:\n${output}")
 endif()
+
+# Verify 3-connection concurrent WAL MVCC snapshot isolation + checkpoint + crash recovery.
+check_cli(0 "No SQLite crash-consistency violations found" --mode wal-mvcc --seeds 24 --ops 40)
+if(NOT output MATCHES "mvcc_snapshots=[1-9]" OR NOT output MATCHES "mvcc_checks=[1-9]")
+    message(FATAL_ERROR "Expected non-zero WAL MVCC snapshot isolation coverage:\n${output}")
+endif()

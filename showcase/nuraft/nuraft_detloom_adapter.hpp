@@ -690,6 +690,8 @@ struct InFlightRpc {
     bool done = false;
 };
 
+class KvStateMachine;
+
 struct ClusterEnv {
     explicit ClusterEnv(detloom::Sim& s) : sim(s), global_mgr(s) {}
 
@@ -698,6 +700,7 @@ struct ClusterEnv {
     uint64_t next_rpc_id = 1;
     std::map<uint64_t, InFlightRpc> inflight_rpcs;
     std::map<int32_t, nuraft::ptr<SimRaftServer>> active_servers;
+    std::map<int32_t, nuraft::ptr<KvStateMachine>> active_state_machines;
 
     // Raft Safety Oracle state:
     // Maps log_idx -> first committed app payload observed anywhere in the cluster.
@@ -719,6 +722,9 @@ struct ClusterEnv {
     uint64_t total_snapshots_applied = 0;
     uint64_t total_srv_added = 0;
     uint64_t total_srv_removed = 0;
+    uint64_t total_lin_puts_completed = 0;
+    uint64_t total_lin_gets_completed = 0;
+    uint64_t total_lin_cas_completed = 0;
 
     void record_commit(int32_t node_id, uint64_t log_idx, uint64_t term,
                        const std::string& payload) {
@@ -786,6 +792,20 @@ struct ClusterEnv {
         std::map<std::string, std::string> kv;
         for (const auto& [idx, rec] : canonical_commits) {
             if (idx > max_log_idx) break;
+            if (rec.payload.starts_with("CAS:")) {
+                const auto p1 = rec.payload.find(':', 4);
+                const auto p2 = (p1 == std::string::npos) ? std::string::npos : rec.payload.find(':', p1 + 1);
+                if (p1 != std::string::npos && p2 != std::string::npos) {
+                    const std::string k = rec.payload.substr(4, p1 - 4);
+                    const std::string exp = rec.payload.substr(p1 + 1, p2 - p1 - 1);
+                    const std::string nv = rec.payload.substr(p2 + 1);
+                    auto it = kv.find(k);
+                    const std::string cur = (it != kv.end()) ? it->second : std::string{};
+                    if (cur == exp) kv[k] = nv;
+                }
+                continue;
+            }
+            if (rec.payload.starts_with("GET:")) continue;
             const auto eq = rec.payload.find('=');
             if (eq != std::string::npos) {
                 kv[rec.payload.substr(0, eq)] = rec.payload.substr(eq + 1);
@@ -862,6 +882,11 @@ public:
         }
     }
 
+    std::string local_get(const std::string& key) const {
+        auto it = kv_.find(key);
+        return (it != kv_.end()) ? it->second : std::string{};
+    }
+
     nuraft::ptr<nuraft::buffer> commit(const nuraft::ulong log_idx,
                                        nuraft::buffer& data) override {
         std::string payload;
@@ -873,6 +898,39 @@ public:
             entry_term = current_term_fn_();
         }
         last_committed_idx_ = log_idx;
+
+        if (payload.starts_with("GET:")) {
+            const std::string key = payload.substr(4);
+            const std::string val = local_get(key);
+            env_.record_commit(node_id_, static_cast<uint64_t>(log_idx), entry_term, payload);
+            auto ret = nuraft::buffer::alloc(1 + val.size());
+            ret->put(static_cast<nuraft::byte>(1));
+            if (!val.empty()) {
+                std::memcpy(ret->data_begin() + 1, val.data(), val.size());
+            }
+            ret->pos(0);
+            return ret;
+        }
+        if (payload.starts_with("CAS:")) {
+            const auto p1 = payload.find(':', 4);
+            const auto p2 = (p1 == std::string::npos) ? std::string::npos : payload.find(':', p1 + 1);
+            bool swapped = false;
+            if (p1 != std::string::npos && p2 != std::string::npos) {
+                const std::string key = payload.substr(4, p1 - 4);
+                const std::string exp = payload.substr(p1 + 1, p2 - p1 - 1);
+                const std::string nv = payload.substr(p2 + 1);
+                if (local_get(key) == exp) {
+                    kv_[key] = nv;
+                    swapped = true;
+                }
+            }
+            env_.record_commit(node_id_, static_cast<uint64_t>(log_idx), entry_term, payload);
+            const std::string tag = swapped ? "OK" : "FAIL";
+            auto ret = nuraft::buffer::alloc(tag.size());
+            std::memcpy(ret->data_begin(), tag.data(), tag.size());
+            ret->pos(0);
+            return ret;
+        }
 
         // Parse "k=v"
         const auto eq = payload.find('=');
@@ -1418,6 +1476,7 @@ inline detloom::Task run_nuraft_node(detloom::HostContext& ctx,
     timer->attach_server(server.get());
     env->global_mgr.register_server(server.get(), ctx.name(), ctx.alive_flag());
     env->active_servers[node_id] = server;
+    env->active_state_machines[node_id] = sm;
 
     nuraft::ptr<nuraft::msg_handler> mh = server;
     rpc_ep->listen(mh);
@@ -1435,6 +1494,7 @@ inline detloom::Task run_nuraft_node(detloom::HostContext& ctx,
         nuraft::ptr<DetLoomTimerScheduler> timer;
         nuraft::ptr<DetLoomRpcEndpoint> rpc_ep;
         nuraft::ptr<SimRaftServer> server;
+        nuraft::ptr<KvStateMachine> sm;
         ~NodeCleanup() {
             if (timer) timer->detach_server();
             if (rpc_ep) rpc_ep->shutdown();
@@ -1442,6 +1502,10 @@ inline detloom::Task run_nuraft_node(detloom::HostContext& ctx,
                 auto it = env->active_servers.find(node_id);
                 if (it != env->active_servers.end() && it->second == server) {
                     env->active_servers.erase(it);
+                }
+                auto smit = env->active_state_machines.find(node_id);
+                if (smit != env->active_state_machines.end() && smit->second == sm) {
+                    env->active_state_machines.erase(smit);
                 }
                 // Cancel and release outbound in-flight RPCs belonging to the crashed host.
                 for (auto rit = env->inflight_rpcs.begin(); rit != env->inflight_rpcs.end(); ) {
@@ -1459,7 +1523,7 @@ inline detloom::Task run_nuraft_node(detloom::HostContext& ctx,
                 server->shutdown();
             }
         }
-    } cleanup{env, node_id, ctx.name(), timer, rpc_ep, server};
+    } cleanup{env, node_id, ctx.name(), timer, rpc_ep, server, sm};
 
     // Main deterministic RPC receive loop driven by DetLoom's simulated network.
     while (ctx.is_alive()) {

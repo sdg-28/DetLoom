@@ -60,6 +60,18 @@ endif()
 check_cli(0 "Reconfig events  : added=[1-9]" --mode membership-chaos --snapshot-distance 0
     --seeds 3 --threads 2 --no-shrink)
 
+# Exercise Jepsen-style LinearizabilityChecker on unmodified eBay/NuRaft:
+# 1) Quorum-replicated Put/Get/CAS must pass with non-zero puts, gets, and CAS ops.
+check_cli(0 "No violations found" --mode linearizability --seeds 5 --threads 2 --no-shrink)
+if(NOT output MATCHES "Linearizability  : puts=[1-9].*gets=[1-9].*cas=[1-9]")
+    message(FATAL_ERROR "Expected non-zero linearizability Put/Get/CAS coverage:\n${output}")
+endif()
+# 2) Unsafe local leader read (stale-read) must be caught, replayed bit-exactly, and shrunk via ddmin.
+check_cli(0 "Linearizability: key" --mode stale-read --seeds 25 --expect-bug)
+if(NOT output MATCHES "REPLAY MATCH" OR NOT output MATCHES "Reduced faults:")
+    message(FATAL_ERROR "Expected REPLAY MATCH and ddmin shrink for stale-read:\n${output}")
+endif()
+
 set(trace "${CMAKE_CURRENT_BINARY_DIR}/short-replay.jsonl")
 file(REMOVE "${trace}")
 check_cli(0 "REPLAY MATCH" --mode replay --duration-ms 500 --trace-out "${trace}")

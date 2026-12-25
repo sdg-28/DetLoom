@@ -10,9 +10,9 @@
 
 | Target System | Domain | Adapter Seam | Verified Result (CI-Gated: Linux GCC, ASan+UBSan, Windows MSVC `/W4 /WX`) | Case Study |
 | --- | --- | --- | --- | --- |
-| [`eBay/NuRaft`](https://github.com/eBay/NuRaft) (`063bb93e`) | Distributed Raft consensus | `global_mgr` + timers + UDP RPC + `VirtualDisk` log/snapshot store | Reproduces `RaftStateMachineSafety` conflict (Seed 10, `ddmin 23 -> 18`, related to [ClickHouse #134150](https://github.com/ClickHouse/ClickHouse/issues/134150)); uncovered PR #657 `RECEIVING_SNAPSHOT` fatal exit (`N8`/`N16`, zero-DetLoom native repro reported in [`eBay/NuRaft#695`](https://github.com/eBay/NuRaft/issues/695)); 180/180 dynamic membership-chaos seeds passing. | [`CASE_STUDY_NURAFT.md`](docs/CASE_STUDY_NURAFT.md) |
+| [`eBay/NuRaft`](https://github.com/eBay/NuRaft) (`063bb93e`) | Distributed Raft consensus | `global_mgr` + timers + UDP RPC + `VirtualDisk` log/snapshot store + `LinearizabilityChecker` | Reproduces `RaftStateMachineSafety` conflict (Seed 10, `ddmin 23 -> 18`, related to [ClickHouse #134150](https://github.com/ClickHouse/ClickHouse/issues/134150)); uncovered PR #657 `RECEIVING_SNAPSHOT` fatal exit (`N8`/`N16`, zero-DetLoom native repro reported in [`eBay/NuRaft#695`](https://github.com/eBay/NuRaft/issues/695)); 100/100 Jepsen-style linearizability seeds passing (9,258 concurrent `Put`/`Get`/`CAS` ops) + `stale-read` shrunk `10 -> 1` partition; 180/180 dynamic membership-chaos seeds passing. | [`CASE_STUDY_NURAFT.md`](docs/CASE_STUDY_NURAFT.md) |
 | [`google/leveldb 1.23`](https://github.com/google/leveldb) (`99b3c03b`) | LSM-Tree storage engine | `leveldb::EnvWrapper` (`DiskEnv`) over `VirtualDisk` | 200/200 randomized crash-fuzz seeds passing (2,268 crashes, 1,222 compactions, 486 `op_seq` cuts, 562 torn WALs); surfaced & fixed a `VirtualDisk` POSIX atomic-rename crash bug; `missing-wal-sync` & `missing-dir-sync` `ddmin` controls. | [`CASE_STUDY_LEVELDB.md`](docs/CASE_STUDY_LEVELDB.md) |
-| [`SQLite 3.49.1`](https://www.sqlite.org/2025/sqlite-amalgamation-3490100.zip) (SHA-256 verified) | B-Tree relational SQL (`DELETE` & `WAL`) | Single-threaded `sqlite3_vfs` v2 + volatile `-shm` over `VirtualDisk` | 200/200 seeds passing (4,891 txns, 4,118 crashes, 1,364 mid-`COMMIT` cuts, 230 nested double crashes during recovery, 881 `ENOSPC` / `SQLITE_FULL` aborts, 1,449 torn writes); single-threaded bit-exact `[REPLAY MATCH]` & `missing-sync` `ddmin`. | [`CASE_STUDY_SQLITE.md`](docs/CASE_STUDY_SQLITE.md) |
+| [`SQLite 3.49.1`](https://www.sqlite.org/2025/sqlite-amalgamation-3490100.zip) (SHA-256 verified) | B-Tree relational SQL (`DELETE`, `WAL`, 3-conn MVCC) | Single-threaded `sqlite3_vfs` v2 + per-handle WAL SHM locks over `VirtualDisk` | 200/200 single-conn seeds (4,891 txns, 4,118 crashes, 230 nested double crashes, 881 `ENOSPC` aborts) + 100/100 3-connection concurrent WAL MVCC seeds (689 snapshots, 1,545 isolation checks, 705 crashes while readers hold read-marks); bit-exact `[REPLAY MATCH]` & `missing-sync` `ddmin`. | [`CASE_STUDY_SQLITE.md`](docs/CASE_STUDY_SQLITE.md) |
 
 ---
 
@@ -74,6 +74,12 @@ python3 tools/render_trace.py nuraft_bug.jsonl -o nuraft_bug.html
 # Independent zero-DetLoom verification against eBay/NuRaft's own FakeNetwork (N8 & N16):
 # see showcase/nuraft/native_pr657_repro.cxx, eBay/NuRaft#695, and docs/CASE_STUDY_NURAFT.md
 
+# Run Jepsen-style LinearizabilityChecker on unmodified eBay/NuRaft (Put + quorum Get + atomic CAS, 100/100 seeds pass)
+./build-nuraft/showcase/nuraft/nuraft_dst_showcase --mode linearizability --seeds 100 --threads 4
+
+# Prove unsafe local is_leader() reads violate linearizability (catches stale read & shrinks 10 -> 1 single partition)
+./build-nuraft/showcase/nuraft/nuraft_dst_showcase --mode stale-read --seeds 20 --expect-bug
+
 # Run injected missing-fsync durability fault scenario (Seed 4, 0xa671b8e8f63e15e5)
 ./build-nuraft/showcase/nuraft/nuraft_dst_showcase --mode missing-fsync --seed 4 --seeds 1 --no-shrink
 ```
@@ -115,6 +121,7 @@ For an offline build, add `-DDETLOOM_SQLITE_SOURCE_DIR=/absolute/path/to/sqlite-
 
 - **Single-threaded bit-exact replay (`[REPLAY MATCH]`)**: Exercises page-level `pwrite_sync`/`pread_sync`/`ftruncate_sync`/`fsync_sync`/`remove_file_sync`, volatile WAL `-shm` index reconstruction on power loss, `VACUUM`, `PRAGMA wal_checkpoint(TRUNCATE)`, mid-`COMMIT` `op_seq` crash cuts, **nested crash-during-recovery** (double power loss), and transient **`ENOSPC` (`SQLITE_FULL`)** rollback atomicity across both `DELETE` rollback journal and `WAL` modes (`PRAGMA integrity_check == "ok"` + exact ACID oracle).
 - **200-seed randomized campaign** (`--mode fuzz --journal both --seeds 200 --ops 45`): **200/200 passed** (100 `DELETE` + 100 `WAL`), covering 4,891 committed transactions, 4,118 simulated crashes, 1,364 mid-`COMMIT` cuts, 230 nested double crashes during recovery, 881 `ENOSPC` (`SQLITE_FULL`) transaction aborts, and 1,449 torn writes in ~4 seconds — zero false positives and no upstream SQLite defects observed under `PRAGMA synchronous = EXTRA`.
+- **3-connection concurrent WAL MVCC campaign** (`--mode wal-mvcc --seeds 100 --ops 45`): **100/100 passed** with per-handle `xLock`/`xShmLock` contention semantics, exercising 1,532 writer commits, 689 overlapping WAL MVCC snapshots across 2 concurrent readers, 1,545 snapshot-isolation checks across `PASSIVE`/`TRUNCATE` checkpoints, and 705 simulated power losses while readers held active WAL read-marks.
 - **Injected fault negative controls**: `--mode missing-sync` detects `database disk image is malformed (rc=11)` in `DELETE` mode (`ddmin` shrinks 25 -> 2 ops, 6 trials) and lost schema in `WAL` mode (`ddmin` shrinks 25 -> 1 op, 6 trials), exporting JSONL traces compatible with `tools/render_trace.py`.
 
 See [`docs/CASE_STUDY_SQLITE.md`](docs/CASE_STUDY_SQLITE.md) for full details, including how `VirtualDisk` automatically caught SQLite's documented `PRAGMA synchronous = FULL` vs `EXTRA` directory-unlink durability boundary (`sqlite3.c:59430`).

@@ -80,11 +80,17 @@ public:
     CutObserver observe_cut;
 
 private:
+    struct VfsFile;
+
     struct ShmState {
         std::vector<std::unique_ptr<uint8_t[]>> regions;
         size_t region_size = 0;
-        uint32_t excl_mask = 0;
-        uint32_t shared_mask = 0;
+        std::map<const VfsFile*, uint32_t> excl_by_handle;
+        std::map<const VfsFile*, uint32_t> shared_by_handle;
+    };
+
+    struct FileLockState {
+        std::map<const VfsFile*, int> level_by_handle;
     };
 
     struct VfsFile {
@@ -140,8 +146,17 @@ private:
 
     static int xClose(sqlite3_file* id) {
         auto* f = reinterpret_cast<VfsFile*>(id);
-        if (!f->vfs->dead_process && f->delete_on_close && f->path[0] != '\0') {
-            (void)f->vfs->disk_.remove_file_sync(f->path);
+        if (f->vfs) {
+            if (auto lit = f->vfs->file_locks_.find(f->path); lit != f->vfs->file_locks_.end()) {
+                lit->second.level_by_handle.erase(f);
+            }
+            if (auto sit = f->vfs->shm_files_.find(f->path); sit != f->vfs->shm_files_.end()) {
+                sit->second.excl_by_handle.erase(f);
+                sit->second.shared_by_handle.erase(f);
+            }
+            if (!f->vfs->dead_process && f->delete_on_close && f->path[0] != '\0') {
+                (void)f->vfs->disk_.remove_file_sync(f->path);
+            }
         }
         f->lock_level = SQLITE_LOCK_NONE;
         return SQLITE_OK;
@@ -218,19 +233,54 @@ private:
 
     static int xLock(sqlite3_file* id, int level) {
         auto* f = reinterpret_cast<VfsFile*>(id);
+        if (f->lock_level >= level) return SQLITE_OK;
+        auto& st = f->vfs->file_locks_[f->path];
+        if (level == SQLITE_LOCK_SHARED) {
+            for (const auto& [h, lv] : st.level_by_handle) {
+                if (h != f && lv >= SQLITE_LOCK_PENDING) return SQLITE_BUSY;
+            }
+        } else if (level == SQLITE_LOCK_RESERVED) {
+            for (const auto& [h, lv] : st.level_by_handle) {
+                if (h != f && lv >= SQLITE_LOCK_RESERVED) return SQLITE_BUSY;
+            }
+        } else if (level == SQLITE_LOCK_PENDING) {
+            for (const auto& [h, lv] : st.level_by_handle) {
+                if (h != f && lv >= SQLITE_LOCK_PENDING) return SQLITE_BUSY;
+            }
+        } else if (level == SQLITE_LOCK_EXCLUSIVE) {
+            for (const auto& [h, lv] : st.level_by_handle) {
+                if (h != f && lv >= SQLITE_LOCK_SHARED) return SQLITE_BUSY;
+            }
+        }
         f->lock_level = level;
+        st.level_by_handle[f] = level;
         return SQLITE_OK;
     }
 
     static int xUnlock(sqlite3_file* id, int level) {
         auto* f = reinterpret_cast<VfsFile*>(id);
         f->lock_level = level;
+        auto& st = f->vfs->file_locks_[f->path];
+        if (level == SQLITE_LOCK_NONE) {
+            st.level_by_handle.erase(f);
+        } else {
+            st.level_by_handle[f] = level;
+        }
         return SQLITE_OK;
     }
 
     static int xCheckReservedLock(sqlite3_file* id, int* res_out) {
         auto* f = reinterpret_cast<VfsFile*>(id);
-        *res_out = (f->lock_level >= SQLITE_LOCK_RESERVED) ? 1 : 0;
+        *res_out = 0;
+        if (auto it = f->vfs->file_locks_.find(f->path); it != f->vfs->file_locks_.end()) {
+            for (const auto& [h, lv] : it->second.level_by_handle) {
+                (void)h;
+                if (lv >= SQLITE_LOCK_RESERVED) {
+                    *res_out = 1;
+                    break;
+                }
+            }
+        }
         return SQLITE_OK;
     }
 
@@ -277,12 +327,27 @@ private:
         auto& shm = f->vfs->shm_files_[f->path];
         const uint32_t mask = ((1U << static_cast<unsigned>(n)) - 1U) << static_cast<unsigned>(offset);
         if (flags & SQLITE_SHM_UNLOCK) {
-            shm.excl_mask &= ~mask;
-            shm.shared_mask &= ~mask;
+            if (auto it = shm.excl_by_handle.find(f); it != shm.excl_by_handle.end()) {
+                it->second &= ~mask;
+                if (it->second == 0) shm.excl_by_handle.erase(it);
+            }
+            if (auto it = shm.shared_by_handle.find(f); it != shm.shared_by_handle.end()) {
+                it->second &= ~mask;
+                if (it->second == 0) shm.shared_by_handle.erase(it);
+            }
         } else if (flags & SQLITE_SHM_EXCLUSIVE) {
-            shm.excl_mask |= mask;
+            for (const auto& [h, m] : shm.excl_by_handle) {
+                if (h != f && (m & mask) != 0) return SQLITE_BUSY;
+            }
+            for (const auto& [h, m] : shm.shared_by_handle) {
+                if (h != f && (m & mask) != 0) return SQLITE_BUSY;
+            }
+            shm.excl_by_handle[f] |= mask;
         } else {
-            shm.shared_mask |= mask;
+            for (const auto& [h, m] : shm.excl_by_handle) {
+                if (h != f && (m & mask) != 0) return SQLITE_BUSY;
+            }
+            shm.shared_by_handle[f] |= mask;
         }
         return SQLITE_OK;
     }
@@ -291,8 +356,13 @@ private:
 
     static int xShmUnmap(sqlite3_file* id, int deleteFlag) {
         auto* f = reinterpret_cast<VfsFile*>(id);
-        if (deleteFlag) {
-            f->vfs->shm_files_.erase(f->path);
+        if (auto it = f->vfs->shm_files_.find(f->path); it != f->vfs->shm_files_.end()) {
+            it->second.excl_by_handle.erase(f);
+            it->second.shared_by_handle.erase(f);
+            if (deleteFlag && it->second.excl_by_handle.empty() &&
+                it->second.shared_by_handle.empty()) {
+                f->vfs->shm_files_.erase(it);
+            }
         }
         return SQLITE_OK;
     }
@@ -400,6 +470,7 @@ private:
     uint64_t op_seq_ = 0;
     uint64_t temp_seq_ = 0;
     std::map<std::string, ShmState> shm_files_;
+    std::map<std::string, FileLockState> file_locks_;
 };
 
 } // namespace detloom_sqlite
