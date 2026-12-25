@@ -62,6 +62,7 @@ int main() {
     disk.set_fault_config(cfg);
     store.append(entry);
     if (errors.adapter_error || errors.disk_fault != "write_file_sync ENOSPC") return 7;
+    if (store.flush()) return 26; // flush() must surface prior ENOSPC persistence failure
     if (store.compact(1)) return 8; // ENOSPC must fail compact() without dropping logs
     if (store.start_index() != 1) return 9;
 

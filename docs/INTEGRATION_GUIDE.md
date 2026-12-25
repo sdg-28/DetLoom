@@ -14,7 +14,7 @@ You do **not** need to rewrite an existing C++ codebase into C++20 coroutines to
 | --- | --- | --- |
 | Background worker / event loop (`global_mgr`, thread pool) | `Scheduler::schedule_host_now(host, cb)` | `DetLoomGlobalMgr` in `showcase/nuraft/nuraft_detloom_adapter.hpp` |
 | Timers & heartbeats (`delayed_task_scheduler`) | `Scheduler::schedule_host_after(host, delay, cb)` + `cancel_event(id)` | `DetLoomTimerScheduler` in `showcase/nuraft/nuraft_detloom_adapter.hpp` |
-| Synchronous storage (`log_store`, `Env`, `VFS`) | `HostDisk::*_sync` (`write_file_sync`, `append_sync`, `pwrite_sync`, `fsync_sync`, `rename_file_sync`, `read_file_sync`) | `VirtualDiskLogStore` (`showcase/nuraft/`) & `DiskEnv` (`showcase/leveldb/disk_env.hpp`) |
+| Synchronous storage (`log_store`, `Env`, `VFS`) | `HostDisk::*_sync` + `detloom/framed_storage.hpp` (`write_framed_file`, `read_framed_file`, `FaultClassification`) | `VirtualDiskLogStore` (`showcase/nuraft/`) & `DiskEnv` (`showcase/leveldb/disk_env.hpp`) |
 | Network / RPC (`rpc_client`, `rpc_listener`) | `HostContext::bind_udp` / `TcpStream` / `rpc::send_rpc` | `DetLoomRpcEndpoint` in `showcase/nuraft/nuraft_detloom_adapter.hpp` |
 | Failure schedule & workload shrinking | `shrink_fault_schedule` or generic `detloom::ddmin_shrink<T>` | `showcase/nuraft/nuraft_dst_showcase.cpp` & `showcase/leveldb/crash_fuzz.cpp` |
 

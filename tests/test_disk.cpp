@@ -1,3 +1,4 @@
+#include "detloom/framed_storage.hpp"
 #include "detloom/profiles.hpp"
 #include "detloom/rpc.hpp"
 #include "detloom/sim.hpp"
@@ -321,6 +322,62 @@ static void test_virtual_disk_atomic_rename_pair_and_subsequent_write() {
     std::cout << "[PASS] test_virtual_disk_atomic_rename_pair_and_subsequent_write\n";
 }
 
+static void test_framed_storage_helper() {
+    using namespace detloom::storage;
+
+    // 1. Round-trip, bit-flip detection, truncation, and trailing-garbage rejection.
+    const std::string framed = frame_payload("raft-state-v1");
+    auto ok_view = unframe_payload(framed);
+    CHECK(ok_view.has_value() && *ok_view == "raft-state-v1");
+
+    std::string flipped = framed;
+    flipped.back() ^= 0x01;
+    CHECK(!unframe_payload(flipped).has_value());
+    CHECK(!unframe_payload(framed.substr(0, framed.size() - 1)).has_value());
+    CHECK(!unframe_payload(framed + "x").has_value());
+    CHECK(!unframe_payload("short").has_value());
+
+    // 2. Atomic write + tombstone flush survives crash cleanly; EIO/ENOSPC classified separately.
+    Sim sim(909);
+    FaultClassification faults;
+    sim.register_host("s", [&faults](HostContext& ctx) -> Task {
+        auto d = ctx.disk();
+        CHECK(write_framed_file(d, "state.bin", "term=5,vote=2", true, faults));
+        auto r = read_framed_file(d, "state.bin");
+        CHECK(r.has_value() && *r == "term=5,vote=2");
+        co_await ctx.sleep(50_ms);
+    });
+    sim.run_for(10_ms);
+    sim.crash("s");
+    CHECK(!faults.adapter_error.has_value());
+    CHECK(!faults.disk_fault.has_value());
+    auto raw_durable = sim.host_disk("s")->read_durable_sync("state.bin");
+    CHECK(raw_durable.has_value());
+    auto decoded = unframe_payload(*raw_durable);
+    CHECK(decoded.has_value() && *decoded == "term=5,vote=2");
+    CHECK(!sim.host_disk("s")->read_durable_sync("state.bin.tmp").has_value());
+
+    // 3. ENOSPC classification & dead-host write discard.
+    VirtualDisk vdisk("n1", sim.scheduler(), Rng(11), sim.trace());
+    auto alive = std::make_shared<bool>(true);
+    HostDisk hd(&vdisk, alive);
+    DiskFaultConfig fcfg;
+    fcfg.enospc_rate = 1.0;
+    vdisk.set_fault_config(fcfg);
+    FaultClassification enospc_faults;
+    CHECK(!write_framed_file(hd, "state.bin", "payload", true, enospc_faults));
+    CHECK(!enospc_faults.adapter_error.has_value());
+    CHECK(enospc_faults.disk_fault.has_value() && *enospc_faults.disk_fault == "write_file_sync ENOSPC");
+
+    *alive = false;
+    FaultClassification dead_faults;
+    CHECK(!write_framed_file(hd, "state.bin", "payload", true, dead_faults));
+    CHECK(!dead_faults.adapter_error.has_value());
+    CHECK(!dead_faults.disk_fault.has_value());
+
+    std::cout << "[PASS] test_framed_storage_helper\n";
+}
+
 int main() {
     test_virtual_disk_fsync_rollback_and_torn_write();
     test_virtual_disk_torn_write_strict_lower_bound_and_self_rename();
@@ -328,6 +385,7 @@ int main() {
     test_virtual_disk_sync_api_crash_and_rename();
     test_virtual_disk_atomic_rename_never_tears_durable_source();
     test_virtual_disk_atomic_rename_pair_and_subsequent_write();
-    std::cout << "tests/test_disk.cpp: " << 6 << " tests passed.\n";
+    test_framed_storage_helper();
+    std::cout << "tests/test_disk.cpp: " << 7 << " tests passed.\n";
     return 0;
 }

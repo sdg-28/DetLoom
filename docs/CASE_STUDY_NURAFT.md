@@ -147,6 +147,8 @@ python3 tools/render_trace.py nuraft_seed10.jsonl -o nuraft_seed10.html
   [3] 2824.00ms heal_all * -> *
 ```
 
+`N8` also reproduces under NuRaft's default `max_append_size = 100` (`--mode snapshot-chaos --max-append-size 100 --seeds 50 --threads 2 --no-shrink`: Seed 48, `4010.81 ms`, fingerprint `0xc2cbdca9aa94da34`, `[REPLAY MATCH]`, across 6,448 created / 517 applied snapshots).
+
 ---
 
 ## 4. Root-Cause Analysis

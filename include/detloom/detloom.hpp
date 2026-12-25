@@ -4,6 +4,7 @@
 #include "detloom/async.hpp"
 #include "detloom/chaos.hpp"
 #include "detloom/disk.hpp"
+#include "detloom/framed_storage.hpp"
 #include "detloom/linearizability.hpp"
 #include "detloom/network.hpp"
 #include "detloom/profiles.hpp"
