@@ -11,7 +11,7 @@ Together with [`eBay/NuRaft`](CASE_STUDY_NURAFT.md) (distributed Raft consensus)
 | Layer | Status |
 | --- | --- |
 | Unmodified upstream SQLite 3.49.1 amalgamation (`SHA256=6cebd1d8...`) built with zero patches | Verified (`FetchContent` URL hash + `SQLITE_THREADSAFE=0`) |
-| 200-seed randomized crash-consistency campaign across both `DELETE` (100 seeds) and `WAL` (100 seeds) | Verified (200/200 passed, 5,200 txns, 3,201 crashes, 1,389 mid-`COMMIT` cuts, 1,320 torn writes) |
+| 200-seed randomized crash-consistency campaign across both `DELETE` (100 seeds) and `WAL` (100 seeds) | Verified (200/200 passed, 4,891 txns, 4,118 crashes, 1,364 mid-`COMMIT` cuts, 230 nested double crashes, 881 `ENOSPC` aborts, 1,449 torn writes) |
 | Single-threaded bit-exact replay (`TraceHash` + counters + verdict) in both `DELETE` and `WAL` modes | Verified (`[REPLAY MATCH]` in CI across Ubuntu GCC Release, ASan+UBSan, Windows MSVC `/W4 /WX`) |
 | Injected `missing-sync` negative controls detected, shrunk with `detloom::ddmin_shrink`, and exported to JSONL | Verified (`DELETE`: `database disk image is malformed`, 25 -> 2 ops; `WAL`: `no such table: kv`, 25 -> 1 op) |
 | Upstream SQLite 3.49.1 durability bug discovered | **None claimed** — unmodified SQLite 3.49.1 passed all 200 seeds under `PRAGMA synchronous = EXTRA` with zero violations |
@@ -65,16 +65,17 @@ rc = sqlite3OsDelete(pPager->pVfs, pPager->zJournal, pPager->extraSync);
 - **`TxnWrite`**: Multi-row `BEGIN IMMEDIATE ... INSERT OR REPLACE / DELETE ... COMMIT`.
 - **`TxnRollback`**: Multi-row `BEGIN IMMEDIATE ... ROLLBACK` (must leave durable state unchanged).
 - **`Maintenance`**: `VACUUM` in `DELETE` mode, `PRAGMA wal_checkpoint(TRUNCATE)` in `WAL` mode.
+- **`DiskFullTxn`**: Injects transient `enospc_rate = 0.45` (`SQLITE_FULL` from `xOpen`/`xWrite`/`xTruncate`) during a multi-row transaction, clears `enospc_rate`, completes rollback if still inside a transaction, simulates a sudden power loss, and asserts `PRAGMA integrity_check == "ok"` plus exact ACID atomicity (`pre_kv` or `post_kv`, zero partial rows).
 - **`CrashLive`**: Sudden power loss on the live `VirtualDisk` (`torn_write_rate = 1.0`, `crash_reorder_rate ∈ {0.0, 0.5}`), fresh VFS reopen, `PRAGMA integrity_check == "ok"`, exact `SELECT k, v FROM kv` match against committed model, and continued live execution on the recovered image.
-- **`CrashMidCommit`**: Captures up to 48 intermediate `VirtualDisk` snapshots at every `pwrite`/`truncate`/`fsync`/`delete` `op_seq` during a `COMMIT`, crashes the selected cut with `torn_write_rate = 1.0` and `crash_reorder_rate ∈ {0.0, 0.5}`, and verifies `PRAGMA integrity_check == "ok"` plus exact ACID atomicity (`recovered == pre_kv || recovered == post_kv`).
+- **`CrashMidCommit` (+ Nested Crash-During-Recovery)**: Captures up to 48 intermediate `VirtualDisk` snapshots at every `pwrite`/`truncate`/`fsync`/`delete` `op_seq` during a `COMMIT`, crashes the selected cut with `torn_write_rate = 1.0` and `crash_reorder_rate ∈ {0.0, 0.5}`, and verifies `PRAGMA integrity_check == "ok"` plus exact ACID atomicity (`pre_kv || post_kv`). While that first recovery runs, the harness also captures up to 32 intermediate `op_seq` cuts inside hot-journal rollback / WAL recovery, applies a **second** power loss mid-recovery, and verifies a third boot still passes `PRAGMA integrity_check == "ok"` and exact ACID atomicity.
 
 ### Verified 200-Seed Campaign (Windows MinGW GCC 15.2.0 Release, `-DDETLOOM_WERROR=ON`)
 
 | Scenario | Command | Result |
 | --- | --- | --- |
-| 200-seed fuzz (100 `DELETE` + 100 `WAL`) | `--mode fuzz --journal both --seeds 200 --ops 45` | **200/200 passed**, 5,200 txns, 3,201 crashes, 1,389 mid-commit cuts, 1,320 torn writes (~3s total) |
-| Bit-exact replay (`DELETE`) | `--mode replay --journal delete --seed 1 --ops 40` | `PASSED`, `[REPLAY MATCH]`, `TraceHash 0xd4a07bfe0be49bf0` (19 txns, 5 rollbacks, 8 `VACUUM`s, 12 crashes, 4 mid-commit cuts, 1 torn write) |
-| Bit-exact replay (`WAL`) | `--mode replay --journal wal --seed 2 --ops 40` | `PASSED`, `[REPLAY MATCH]`, `TraceHash 0xd5c96e344bcda922` (20 txns, 5 rollbacks, 6 checkpoints, 16 crashes, 6 mid-commit cuts, 7 torn writes) |
+| 200-seed fuzz (100 `DELETE` + 100 `WAL`) | `--mode fuzz --journal both --seeds 200 --ops 45` | **200/200 passed**, 4,891 txns, 4,118 crashes, 1,364 mid-commit cuts, 230 double crashes, 881 `ENOSPC` aborts, 1,449 torn writes (~4s total) |
+| Bit-exact replay (`DELETE`) | `--mode replay --journal delete --seed 1 --ops 40` | `PASSED`, `[REPLAY MATCH]`, `TraceHash 0x7c9c145c561ccee6` (18 txns, 3 rollbacks, 6 `VACUUM`s, 18 crashes, 3 mid-commit cuts, 2 double crashes, 6 `ENOSPC` aborts, 4 torn writes) |
+| Bit-exact replay (`WAL`) | `--mode replay --journal wal --seed 2 --ops 40` | `PASSED`, `[REPLAY MATCH]`, `TraceHash 0x60715a737a5d0f76` (15 txns, 1 rollback, 8 checkpoints, 19 crashes, 2 mid-commit cuts, 3 `ENOSPC` aborts, 4 torn writes) |
 | Negative control (`missing-sync`, `DELETE`) | `--mode missing-sync --journal delete --seed 1 --seeds 10 --ops 24 --expect-bug` | Caught `database disk image is malformed (rc=11)`, `[REPLAY MATCH]` (`0x4fb5f240d9e6c3e5`), `ddmin` **25 -> 2 ops** (6 trials), 46 JSONL events rendered via `tools/render_trace.py` |
 | Negative control (`missing-sync`, `WAL`) | `--mode missing-sync --journal wal --seed 1 --seeds 10 --ops 24 --expect-bug` | Caught `prepare SELECT failed: no such table: kv`, `[REPLAY MATCH]` (`0x7c18e1024e038b38`), `ddmin` **25 -> 1 op** (6 trials) |
 
@@ -82,9 +83,9 @@ rc = sqlite3OsDelete(pPager->pVfs, pPager->zJournal, pPager->extraSync);
 
 ## 5. Modeling Boundaries
 
-1. **Single-connection, single-threaded (`SQLITE_THREADSAFE=0`)**: Exercises B-Tree, rollback journal, WAL, checkpointing, `VACUUM`, and crash recovery deterministically, but does not model multi-process POSIX `fcntl` / Windows byte-range lock contention or concurrent reader/writer WAL snapshots across OS threads.
+1. **Single-connection, single-threaded (`SQLITE_THREADSAFE=0`)**: Exercises B-Tree, rollback journal, WAL, checkpointing, `VACUUM`, nested crash-during-recovery, and `SQLITE_FULL` handling deterministically, but does not model multi-process POSIX `fcntl` / Windows byte-range lock contention or concurrent reader/writer WAL snapshots across OS threads.
 2. **Per-file directory sync model**: `xDelete(..., syncDir=1)` flushes the deleted path's tombstone via `VirtualDisk::fsync_sync(norm)` rather than modeling a full hierarchical directory inode tree.
-3. **Storage fault coverage**: Focuses on `torn_write_rate`, `crash_reorder_rate`, mid-commit `op_seq` cuts, and omitted `fsync`. Out-of-space (`SQLITE_FULL`) and `bit_rot_rate` corruption handling are wired in `DetLoomSqliteVfs` (`SQLITE_FULL` / `SQLITE_IOERR_*`) and can be layered on top in future scenarios.
+3. **Storage fault coverage**: Exercises `torn_write_rate`, `crash_reorder_rate`, mid-commit & mid-recovery `op_seq` cuts, transient `enospc_rate` (`SQLITE_FULL`), and omitted `fsync`. Silent storage corruption (`bit_rot_rate`) is supported by `VirtualDisk` and can be enabled for checksum/corruption-detection scenarios.
 
 ---
 

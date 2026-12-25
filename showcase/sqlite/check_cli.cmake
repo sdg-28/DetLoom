@@ -53,3 +53,9 @@ check_cli(0 "INJECTED FAULT: missing-sync" --mode missing-sync --journal wal
 if(NOT output MATCHES "REPLAY MATCH" OR NOT output MATCHES "Reduced ops:")
     message(FATAL_ERROR "Expected WAL missing-sync REPLAY MATCH and ddmin output:\n${output}")
 endif()
+
+# Verify fuzz mode exercises both nested double-crashes and ENOSPC aborts with zero violations.
+check_cli(0 "No SQLite crash-consistency violations found" --mode fuzz --journal both --seeds 12 --ops 32)
+if(NOT output MATCHES "double_crashes=[1-9]" OR NOT output MATCHES "enospc_aborts=[1-9]")
+    message(FATAL_ERROR "Expected non-zero double_crashes and enospc_aborts coverage:\n${output}")
+endif()

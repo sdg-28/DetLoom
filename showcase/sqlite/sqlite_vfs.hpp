@@ -320,7 +320,9 @@ private:
         if (!self->disk_.exists(norm)) {
             if (flags & SQLITE_OPEN_CREATE) {
                 const auto res = self->disk_.write_file_sync(norm, {});
-                if (!res.ok()) return SQLITE_CANTOPEN;
+                if (!res.ok()) {
+                    return (res.error == detloom::DiskError::NoSpace) ? SQLITE_FULL : SQLITE_CANTOPEN;
+                }
             } else {
                 return SQLITE_CANTOPEN;
             }

@@ -4,7 +4,15 @@
 
 **Deterministic Simulation Testing (DST) for existing C++ distributed systems and storage engines — zero external dependencies, single-threaded deterministic replay across Linux, Windows, and macOS.**
 
-> **Design focus:** Many DST frameworks require rewriting the system under test around framework-specific coroutines and only ship synthetic demos. DetLoom provides both C++20 coroutine and synchronous/callback integration seams so existing C++ codebases can run deterministically under network partitions, host pauses, and crash-consistent storage faults.
+> **Design focus:** Many DST frameworks require rewriting the system under test around framework-specific coroutines and only ship synthetic demos. DetLoom provides both C++20 coroutine and synchronous/callback integration seams so existing C/C++ codebases can run deterministically under network partitions, host pauses, and crash-consistent storage faults.
+
+## Verified Real-World C/C++ Integrations (Zero Upstream Patches)
+
+| Target System | Domain | Adapter Seam | Verified Result (CI-Gated: Linux GCC, ASan+UBSan, Windows MSVC `/W4 /WX`) | Case Study |
+| --- | --- | --- | --- | --- |
+| [`eBay/NuRaft`](https://github.com/eBay/NuRaft) (`063bb93e`) | Distributed Raft consensus | `global_mgr` + timers + UDP RPC + `VirtualDisk` log/snapshot store | Reproduces `RaftStateMachineSafety` conflict (Seed 10, `ddmin 23 -> 18`, related to [ClickHouse #134150](https://github.com/ClickHouse/ClickHouse/issues/134150)); uncovered PR #657 `RECEIVING_SNAPSHOT` fatal exit (`N8`/`N16`, zero-DetLoom native repro reported in [`eBay/NuRaft#695`](https://github.com/eBay/NuRaft/issues/695)); 180/180 dynamic membership-chaos seeds passing. | [`CASE_STUDY_NURAFT.md`](docs/CASE_STUDY_NURAFT.md) |
+| [`google/leveldb 1.23`](https://github.com/google/leveldb) (`99b3c03b`) | LSM-Tree storage engine | `leveldb::EnvWrapper` (`DiskEnv`) over `VirtualDisk` | 200/200 randomized crash-fuzz seeds passing (2,268 crashes, 1,222 compactions, 486 `op_seq` cuts, 562 torn WALs); surfaced & fixed a `VirtualDisk` POSIX atomic-rename crash bug; `missing-wal-sync` & `missing-dir-sync` `ddmin` controls. | [`CASE_STUDY_LEVELDB.md`](docs/CASE_STUDY_LEVELDB.md) |
+| [`SQLite 3.49.1`](https://www.sqlite.org/2025/sqlite-amalgamation-3490100.zip) (SHA-256 verified) | B-Tree relational SQL (`DELETE` & `WAL`) | Single-threaded `sqlite3_vfs` v2 + volatile `-shm` over `VirtualDisk` | 200/200 seeds passing (4,891 txns, 4,118 crashes, 1,364 mid-`COMMIT` cuts, 230 nested double crashes during recovery, 881 `ENOSPC` / `SQLITE_FULL` aborts, 1,449 torn writes); single-threaded bit-exact `[REPLAY MATCH]` & `missing-sync` `ddmin`. | [`CASE_STUDY_SQLITE.md`](docs/CASE_STUDY_SQLITE.md) |
 
 ---
 
@@ -105,8 +113,8 @@ ctest --test-dir build-sqlite -C Release -R '^detloom_sqlite_' --output-on-failu
 
 For an offline build, add `-DDETLOOM_SQLITE_SOURCE_DIR=/absolute/path/to/sqlite-amalgamation-3490100`.
 
-- **Single-threaded bit-exact replay (`[REPLAY MATCH]`)**: Exercises page-level `pwrite_sync`/`pread_sync`/`ftruncate_sync`/`fsync_sync`/`remove_file_sync`, volatile WAL `-shm` index reconstruction on power loss, `VACUUM`, `PRAGMA wal_checkpoint(TRUNCATE)`, and mid-`COMMIT` `op_seq` crash cuts across both `DELETE` rollback journal and `WAL` modes (`PRAGMA integrity_check == "ok"` + exact ACID oracle).
-- **200-seed randomized campaign** (`--mode fuzz --journal both --seeds 200 --ops 45`): **200/200 passed** (100 `DELETE` + 100 `WAL`), covering 5,200 committed transactions, 3,201 simulated crashes, 1,389 mid-`COMMIT` cuts, and 1,320 torn writes in ~3 seconds — zero false positives and no upstream SQLite defects observed under `PRAGMA synchronous = EXTRA`.
+- **Single-threaded bit-exact replay (`[REPLAY MATCH]`)**: Exercises page-level `pwrite_sync`/`pread_sync`/`ftruncate_sync`/`fsync_sync`/`remove_file_sync`, volatile WAL `-shm` index reconstruction on power loss, `VACUUM`, `PRAGMA wal_checkpoint(TRUNCATE)`, mid-`COMMIT` `op_seq` crash cuts, **nested crash-during-recovery** (double power loss), and transient **`ENOSPC` (`SQLITE_FULL`)** rollback atomicity across both `DELETE` rollback journal and `WAL` modes (`PRAGMA integrity_check == "ok"` + exact ACID oracle).
+- **200-seed randomized campaign** (`--mode fuzz --journal both --seeds 200 --ops 45`): **200/200 passed** (100 `DELETE` + 100 `WAL`), covering 4,891 committed transactions, 4,118 simulated crashes, 1,364 mid-`COMMIT` cuts, 230 nested double crashes during recovery, 881 `ENOSPC` (`SQLITE_FULL`) transaction aborts, and 1,449 torn writes in ~4 seconds — zero false positives and no upstream SQLite defects observed under `PRAGMA synchronous = EXTRA`.
 - **Injected fault negative controls**: `--mode missing-sync` detects `database disk image is malformed (rc=11)` in `DELETE` mode (`ddmin` shrinks 25 -> 2 ops, 6 trials) and lost schema in `WAL` mode (`ddmin` shrinks 25 -> 1 op, 6 trials), exporting JSONL traces compatible with `tools/render_trace.py`.
 
 See [`docs/CASE_STUDY_SQLITE.md`](docs/CASE_STUDY_SQLITE.md) for full details, including how `VirtualDisk` automatically caught SQLite's documented `PRAGMA synchronous = FULL` vs `EXTRA` directory-unlink durability boundary (`sqlite3.c:59430`).

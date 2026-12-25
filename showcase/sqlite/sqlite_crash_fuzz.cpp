@@ -136,6 +136,7 @@ enum class SqlOpKind : uint8_t {
     TxnWrite,
     TxnRollback,
     Maintenance, // WAL checkpoint(TRUNCATE) in WAL mode, VACUUM in DELETE mode
+    DiskFullTxn, // Transient ENOSPC (SQLITE_FULL) injection + post-abort crash atomicity check
     CrashLive,
     CrashMidCommit
 };
@@ -151,24 +152,31 @@ struct SqlOp {
     std::vector<RowMutation> mutations;
     double torn_write_rate = 1.0;
     double crash_reorder_rate = 0.5;
+    double enospc_rate = 0.0;
     uint32_t cut_selector = 0;
+    uint32_t recovery_cut_selector = 0;
 
     std::string describe() const {
         std::ostringstream oss;
         switch (kind) {
             case SqlOpKind::TxnWrite:
             case SqlOpKind::TxnRollback:
+            case SqlOpKind::DiskFullTxn:
             case SqlOpKind::CrashMidCommit: {
-                oss << (kind == SqlOpKind::TxnWrite
-                            ? "txn_commit("
-                            : (kind == SqlOpKind::TxnRollback ? "txn_rollback(" : "crash_mid_commit("));
+                if (kind == SqlOpKind::TxnWrite) oss << "txn_commit(";
+                else if (kind == SqlOpKind::TxnRollback) oss << "txn_rollback(";
+                else if (kind == SqlOpKind::DiskFullTxn) oss << "disk_full_txn(";
+                else oss << "crash_mid_commit(";
                 for (size_t i = 0; i < mutations.size(); ++i) {
                     if (i > 0) oss << ",";
                     oss << (mutations[i].is_delete ? "-" : "+") << mutations[i].key;
                     if (!mutations[i].is_delete) oss << "[" << mutations[i].value.size() << "]";
                 }
-                if (kind == SqlOpKind::CrashMidCommit) {
-                    oss << "; sel=" << cut_selector
+                if (kind == SqlOpKind::DiskFullTxn) {
+                    oss << "; enospc=" << std::fixed << std::setprecision(2) << enospc_rate
+                        << ", torn=" << torn_write_rate << ", reorder=" << crash_reorder_rate;
+                } else if (kind == SqlOpKind::CrashMidCommit) {
+                    oss << "; sel=" << cut_selector << ", rec_sel=" << recovery_cut_selector
                         << ", torn=" << std::fixed << std::setprecision(2) << torn_write_rate
                         << ", reorder=" << crash_reorder_rate;
                 }
@@ -219,18 +227,25 @@ std::vector<SqlOp> generate_workload(uint64_t seed, size_t num_ops) {
     for (size_t i = 0; i < num_ops; ++i) {
         SqlOp op;
         const uint64_t roll = rng.range_u64(0, 99);
-        if (roll < 42) {
+        if (roll < 38) {
             op.kind = SqlOpKind::TxnWrite;
             op.mutations = rand_mutations(1, 3);
-        } else if (roll < 54) {
+        } else if (roll < 48) {
             op.kind = SqlOpKind::TxnRollback;
             op.mutations = rand_mutations(1, 3);
-        } else if (roll < 66) {
+        } else if (roll < 58) {
             op.kind = SqlOpKind::Maintenance;
-        } else if (roll < 82) {
+        } else if (roll < 68) {
+            op.kind = SqlOpKind::DiskFullTxn;
+            op.mutations = rand_mutations(1, 3);
+            op.enospc_rate = 0.45;
+            op.torn_write_rate = 1.0;
+            op.crash_reorder_rate = rng.chance(0.65) ? 0.5 : 0.0;
+        } else if (roll < 84) {
             op.kind = SqlOpKind::CrashMidCommit;
             op.mutations = rand_mutations(1, 3);
             op.cut_selector = static_cast<uint32_t>(rng.range_u64(0, 10000));
+            op.recovery_cut_selector = static_cast<uint32_t>(rng.range_u64(0, 10000));
             op.torn_write_rate = 1.0;
             op.crash_reorder_rate = rng.chance(0.65) ? 0.5 : 0.0;
         } else {
@@ -390,6 +405,8 @@ struct RunOutcome {
     uint64_t maintenance_ops = 0;
     uint64_t crashes = 0;
     uint64_t mid_commit_cuts = 0;
+    uint64_t double_crashes = 0;
+    uint64_t enospc_aborts = 0;
     uint64_t torn_writes = 0;
     uint64_t trace_events = 0;
     uint64_t trace_fingerprint = 0;
@@ -399,6 +416,7 @@ struct RunOutcome {
                failed_step == o.failed_step && committed_txns == o.committed_txns &&
                rolled_back_txns == o.rolled_back_txns && maintenance_ops == o.maintenance_ops &&
                crashes == o.crashes && mid_commit_cuts == o.mid_commit_cuts &&
+               double_crashes == o.double_crashes && enospc_aborts == o.enospc_aborts &&
                torn_writes == o.torn_writes && trace_fingerprint == o.trace_fingerprint;
     }
 };
@@ -468,14 +486,18 @@ RunOutcome execute_workload(uint64_t seed,
 
     KvMap committed_kv;
 
-    auto verify_crash_image = [&](size_t step_idx,
+    auto verify_crash_image = [&](auto& self_fn,
+                                  size_t step_idx,
                                   VirtualDisk& crashed_disk,
                                   double torn_rate,
                                   double reorder_rate,
                                   const KvMap& allowed_pre,
                                   const std::optional<KvMap>& allowed_post,
                                   const std::string& cut_label,
-                                  bool advance_live) -> bool {
+                                  bool advance_live,
+                                  bool test_double_crash,
+                                  uint32_t recovery_sel,
+                                  KvMap* recovered_out) -> bool {
         DiskFaultConfig fcfg;
         fcfg.torn_write_rate = torn_rate;
         fcfg.crash_reorder_rate = reorder_rate;
@@ -505,14 +527,29 @@ RunOutcome execute_workload(uint64_t seed,
             vfs->omit_fsync = omit_fsync;
             active_vfs = vfs.get();
         } else {
+            const std::string chk_name =
+                vfs_name + (test_double_crash ? "_chk1" : "_chk2");
             local_vfs = std::make_unique<DetLoomSqliteVfs>(
-                vfs_name + "_chk", crashed_disk, sim.scheduler(), vfs_rng, /*make_default=*/false);
+                chk_name, crashed_disk, sim.scheduler(), vfs_rng, /*make_default=*/false);
             local_vfs->omit_fsync = omit_fsync;
             active_vfs = local_vfs.get();
         }
 
+        // Optionally capture intermediate VirtualDisk cuts during hot-journal / WAL recovery
+        // to simulate a second power loss mid-recovery (nested crash-during-recovery).
+        std::vector<MidCommitCut> recovery_cuts;
+        if (test_double_crash && !advance_live) {
+            active_vfs->observe_cut = [&](uint64_t seq, std::string_view vop,
+                                          const std::string& path, const VirtualDisk& state) {
+                if (recovery_cuts.size() < 32) {
+                    recovery_cuts.push_back(MidCommitCut{seq, std::string(vop) + ":" + path, state});
+                }
+            };
+        }
+
         auto [reopened, rerr] = open_db(active_vfs->name(), false);
         if (rerr) {
+            active_vfs->observe_cut = nullptr;
             out.ok = false;
             out.failed_step = step_idx;
             out.violation = "SqliteCrashViolation: reopen failed after " + cut_label + ": " + *rerr;
@@ -523,6 +560,7 @@ RunOutcome execute_workload(uint64_t seed,
 
         auto [ierr, ic_text] = check_integrity(reopened.db);
         if (ierr || ic_text != "ok") {
+            active_vfs->observe_cut = nullptr;
             out.ok = false;
             out.failed_step = step_idx;
             out.violation = "SqliteCrashViolation: PRAGMA integrity_check failed after " +
@@ -533,6 +571,7 @@ RunOutcome execute_workload(uint64_t seed,
         }
 
         auto [qerr, recovered] = read_all_kv(reopened.db);
+        active_vfs->observe_cut = nullptr;
         if (qerr) {
             out.ok = false;
             out.failed_step = step_idx;
@@ -556,8 +595,23 @@ RunOutcome execute_workload(uint64_t seed,
 
         sim.trace().record(step_t, TraceKind::HostRestart, "sqlite_db", cut_label,
                            matches_post ? "recovered=post_txn" : "recovered=pre_txn");
+        if (recovered_out) {
+            *recovered_out = recovered;
+        }
         if (advance_live) {
             db = std::move(reopened);
+        }
+
+        if (test_double_crash && !advance_live && !recovery_cuts.empty()) {
+            const MidCommitCut& rcut = recovery_cuts[recovery_sel % recovery_cuts.size()];
+            VirtualDisk rec_img = rcut.image;
+            ++out.double_crashes;
+            if (!self_fn(self_fn, step_idx, rec_img, torn_rate, reorder_rate, allowed_pre,
+                         allowed_post,
+                         "double_crash#" + std::to_string(rcut.op_seq) + ":" + rcut.label,
+                         /*advance_live=*/false, /*test_double_crash=*/false, 0, nullptr)) {
+                return false;
+            }
         }
         return true;
     };
@@ -595,10 +649,50 @@ RunOutcome execute_workload(uint64_t seed,
                 break;
             }
             ++out.maintenance_ops;
+        } else if (op.kind == SqlOpKind::DiskFullTxn) {
+            const KvMap pre_kv = committed_kv;
+            const KvMap post_kv = apply_mutations(pre_kv, op.mutations);
+            DiskFaultConfig enospc_cfg;
+            enospc_cfg.enospc_rate = op.enospc_rate;
+            enospc_cfg.sector_size = DetLoomSqliteVfs::kSectorSize;
+            live_disk->set_fault_config(enospc_cfg);
+            auto txn_err = run_txn_sql(db.db, op.mutations, true);
+            live_disk->set_fault_config(DiskFaultConfig{});
+
+            if (txn_err) {
+                ++out.enospc_aborts;
+                if (!sqlite3_get_autocommit(db.db)) {
+                    if (auto rb_err = exec_sql(db.db, "ROLLBACK;")) {
+                        out.ok = false;
+                        out.failed_step = step;
+                        out.violation = "SqliteCrashViolation: ROLLBACK after ENOSPC failed: " + *rb_err;
+                        sim.trace().record(step_t, TraceKind::InvariantFail, "SqliteCrashViolation",
+                                           "enospc_rollback", out.violation);
+                        break;
+                    }
+                }
+                VirtualDisk snapshot = *live_disk;
+                KvMap recovered_kv;
+                if (!verify_crash_image(verify_crash_image, step, snapshot, op.torn_write_rate,
+                                        op.crash_reorder_rate, pre_kv, post_kv, "after_enospc",
+                                        /*advance_live=*/true, /*test_double_crash=*/false, 0,
+                                        &recovered_kv)) {
+                    break;
+                }
+                committed_kv = std::move(recovered_kv);
+                if (committed_kv == post_kv) {
+                    ++out.committed_txns;
+                }
+            } else {
+                committed_kv = post_kv;
+                ++out.committed_txns;
+            }
         } else if (op.kind == SqlOpKind::CrashLive) {
             VirtualDisk snapshot = *live_disk;
-            if (!verify_crash_image(step, snapshot, op.torn_write_rate, op.crash_reorder_rate,
-                                    committed_kv, std::nullopt, "live", true)) {
+            if (!verify_crash_image(verify_crash_image, step, snapshot, op.torn_write_rate,
+                                    op.crash_reorder_rate, committed_kv, std::nullopt, "live",
+                                    /*advance_live=*/true, /*test_double_crash=*/false, 0,
+                                    nullptr)) {
                 break;
             }
         } else if (op.kind == SqlOpKind::CrashMidCommit) {
@@ -626,10 +720,11 @@ RunOutcome execute_workload(uint64_t seed,
                 const MidCommitCut& cut = cuts[op.cut_selector % cuts.size()];
                 VirtualDisk image = cut.image;
                 ++out.mid_commit_cuts;
-                if (!verify_crash_image(step, image, op.torn_write_rate, op.crash_reorder_rate,
-                                        pre_kv, post_kv,
+                if (!verify_crash_image(verify_crash_image, step, image, op.torn_write_rate,
+                                        op.crash_reorder_rate, pre_kv, post_kv,
                                         "mid_commit#" + std::to_string(cut.op_seq) + ":" + cut.label,
-                                        false)) {
+                                        /*advance_live=*/false, /*test_double_crash=*/true,
+                                        op.recovery_cut_selector, nullptr)) {
                     break;
                 }
             }
@@ -686,6 +781,8 @@ int main(int argc, char** argv) {
                   << " | Maintenance: " << r1.maintenance_ops
                   << " | Crashes: " << r1.crashes
                   << " | Mid-commit cuts: " << r1.mid_commit_cuts
+                  << " | Double crashes: " << r1.double_crashes
+                  << " | ENOSPC aborts: " << r1.enospc_aborts
                   << " | Torn writes: " << r1.torn_writes << "\n"
                   << "  TraceHash     : 0x" << std::hex << r1.trace_fingerprint << std::dec << "\n"
                   << "  Replay check  : " << (matched ? "[REPLAY MATCH]" : "[REPLAY MISMATCH!]") << "\n";
@@ -718,6 +815,8 @@ int main(int argc, char** argv) {
     uint64_t total_txns = 0;
     uint64_t total_crashes = 0;
     uint64_t total_mid_cuts = 0;
+    uint64_t total_double_crashes = 0;
+    uint64_t total_enospc_aborts = 0;
     uint64_t total_torn = 0;
 
     std::optional<uint64_t> fail_seed;
@@ -731,6 +830,8 @@ int main(int argc, char** argv) {
         total_txns += r.committed_txns;
         total_crashes += r.crashes;
         total_mid_cuts += r.mid_commit_cuts;
+        total_double_crashes += r.double_crashes;
+        total_enospc_aborts += r.enospc_aborts;
         total_torn += r.torn_writes;
 
         if (!r.ok) {
@@ -753,6 +854,8 @@ int main(int argc, char** argv) {
               << "  Coverage: committed_txns=" << total_txns
               << " crashes=" << total_crashes
               << " mid_commit_cuts=" << total_mid_cuts
+              << " double_crashes=" << total_double_crashes
+              << " enospc_aborts=" << total_enospc_aborts
               << " torn_writes=" << total_torn << "\n";
 
     if (!fail_seed.has_value()) {
