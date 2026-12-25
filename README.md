@@ -61,7 +61,10 @@ cmake --build build-nuraft --target nuraft_dst_showcase --parallel
 python3 tools/render_trace.py nuraft_bug.jsonl -o nuraft_bug.html
 
 # Run snapshot-sync chaos (reproduces upstream PR #657 N8 Leader fatal exit on Seed 2, ddmin 13 -> 4 events)
-./build-nuraft/showcase/nuraft/nuraft_dst_showcase --mode snapshot-chaos --seed 2 --seeds 1 --expect-bug
+./build-nuraft/showcase/nuraft/nuraft_dst_showcase --mode snapshot-chaos --seed 2 --seeds 1 --expect-bug --trace-out nuraft_n8.jsonl
+
+# Independent zero-DetLoom verification against eBay/NuRaft's own FakeNetwork (N8 & N16):
+# see showcase/nuraft/native_pr657_repro.cxx and docs/CASE_STUDY_NURAFT.md#41-fatal-leader-crash-on-receiving_snapshot-n8--n16-verified-on-native-ebaynuraft
 
 # Run injected missing-fsync durability fault scenario (Seed 4, 0xa671b8e8f63e15e5)
 ./build-nuraft/showcase/nuraft/nuraft_dst_showcase --mode missing-fsync --seed 4 --seeds 1 --no-shrink

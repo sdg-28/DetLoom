@@ -160,8 +160,64 @@ python3 tools/render_trace.py nuraft_seed10.jsonl -o nuraft_seed10.html
    - If leadership transfers mid-snapshot to a leader whose `cur_nxt_idx < follower.next_slot()`, the follower declines the new leader's `AppendEntries` with `(next_idx = follower.next_slot(), extra_order = RECEIVING_SNAPSHOT)`. The leader jumps `p->next_log_idx` above `cur_nxt_idx`, and the next `create_append_entries_req` (`handle_append_entries.cxx:496-501`, evaluated **before** `is_snapshot_sync_needed()` at line 517) aborts the leader process with `N8_peer_last_log_idx_too_large` / `_sys_exit(-1)`.
 2. **Bug B — Companion `N16_snapshot_for_peer_not_found` (`src/handle_snapshot_sync.cxx:118-131`)**:
    - Even when `follower.next_slot() <= leader.cur_nxt_idx` (bypassing `N8`, or under a naive clamp to `cur_nxt_idx`), if `last_log_idx > leader.last_snapshot->get_last_log_idx()` (or `snp == nilptr`), `is_snapshot_sync_needed()` enters `create_sync_snapshot_req()` and immediately aborts the leader with `N16_snapshot_for_peer_not_found` / `_sys_exit(-1)`.
-3. **Zero-DetLoom Native Verification**:
-   - Both `N8` (`Peer's lastLogIndex is too large 15 v.s. 14`) and `N16` (`failed to find a snapshot for peer 1 ... last log idx 11, snp last log idx 10`) reproduce deterministically on unmodified `eBay/NuRaft @ 063bb93e` using NuRaft's own `FakeNetwork` (`tests/unit/fake_network.cxx`), `inmem_log_store`, `TestSm`, and `TestMgr` — with zero UDP reordering and zero DetLoom code.
+3. **Zero-DetLoom Native Verification (Step-by-Step Guide for Independent Reproduction)**:
+   - To let anyone verify both `N8` and `N16` without trusting DetLoom's adapter or simulated UDP network, [`showcase/nuraft/native_pr657_repro.cxx`](../showcase/nuraft/native_pr657_repro.cxx) provides a standalone ~145 LOC reproducer that includes **only** `eBay/NuRaft` headers and uses NuRaft's own `FakeNetwork`, `inmem_log_store`, `TestSm`, and `TestMgr`.
+
+   **Option A — Reuse the `libnuraft_core` & fetched NuRaft source from a DetLoom build (Linux/macOS):**
+   ```bash
+   # 1. Build DetLoom's NuRaft target once (fetches unmodified eBay/NuRaft @ 063bb93e)
+   cmake -S . -B build-nuraft -DCMAKE_BUILD_TYPE=Release -DDETLOOM_BUILD_NURAFT_SHOWCASE=ON
+   cmake --build build-nuraft --target nuraft_core --parallel
+
+   # 2. Compile the standalone native reproducer directly against unmodified NuRaft
+   NURAFT=build-nuraft/_deps/nuraft-src
+   g++ -std=c++20 -O2 \
+     -I"$NURAFT/include" -I"$NURAFT/include/libnuraft" -I"$NURAFT/src" \
+     -I"$NURAFT/tests" -I"$NURAFT/tests/unit" -I"$NURAFT/examples" \
+     showcase/nuraft/native_pr657_repro.cxx \
+     "$NURAFT/tests/unit/fake_network.cxx" \
+     "$NURAFT/examples/logger.cc" \
+     "$NURAFT/examples/in_memory_log_store.cxx" \
+     build-nuraft/showcase/nuraft/libnuraft_core.a \
+     -pthread -o build-nuraft/native_pr657_repro
+
+   # 3. Reproduce Bug A (N8) and Bug B (N16) — both abort Leader S3; inspect srv3.log
+   mkdir -p /tmp/nuraft_repro && cd /tmp/nuraft_repro
+   "$OLDPWD/build-nuraft/native_pr657_repro" n8  ; tail -n 8 srv3.log
+   "$OLDPWD/build-nuraft/native_pr657_repro" n16 ; tail -n 8 srv3.log
+   ```
+
+   **Option B — Verify on Windows (MinGW GCC, PowerShell):**
+   ```powershell
+   $nuraft = "build-nuraft\_deps\nuraft-src"
+   g++ -std=c++20 -O2 `
+     -I"$nuraft\include" -I"$nuraft\include\libnuraft" -I"$nuraft\src" `
+     -I"$nuraft\tests" -I"$nuraft\tests\unit" -I"$nuraft\examples" `
+     showcase\nuraft\native_pr657_repro.cxx `
+     "$nuraft\tests\unit\fake_network.cxx" `
+     "$nuraft\examples\logger.cc" `
+     "$nuraft\examples\in_memory_log_store.cxx" `
+     build-nuraft\showcase\nuraft\libnuraft_core.a `
+     -pthread -o build-nuraft\native_pr657_repro.exe
+
+   .\build-nuraft\native_pr657_repro.exe n8  ; Get-Content srv3.log -Tail 8
+   .\build-nuraft\native_pr657_repro.exe n16 ; Get-Content srv3.log -Tail 8
+   ```
+
+   **Expected output in `srv3.log` on unmodified `eBay/NuRaft @ 063bb93e`:**
+   - `n8` aborts with:
+     ```text
+     [INFO] peer 1 was in snapshot sync mode, re-sending a snapshot. peers next log idx: 14, resp next idx: 16 [handle_append_entries.cxx:1364]
+     [INFO] received extra order: RECEIVING_SNAPSHOT [handle_append_entries.cxx:1371]
+     [ERRO] Peer's lastLogIndex is too large 15 v.s. 14, [handle_append_entries.cxx:498, create_append_entries_req()]
+     ```
+   - `n16` aborts with:
+     ```text
+     [INFO] peer 1 was in snapshot sync mode, re-sending a snapshot. peers next log idx: 12, resp next idx: 12 [handle_append_entries.cxx:1364]
+     [DEBG] send snapshot peer 1, peer log idx: 11, my starting idx: 11, my log idx: 14, last_snapshot_log_idx: 10, snapshot sync needed: 1 [handle_append_entries.cxx:573]
+     [ERRO] system is running into fatal errors, failed to find a snapshot for peer 1 (snapshot null: 0, snapshot doesn't contais lastLogIndex: 1) [handle_snapshot_sync.cxx:121]
+     [ERRO] last log idx 11, snp last log idx 10 [handle_snapshot_sync.cxx:127]
+     ```
 
 ### 4.2 `RaftStateMachineSafety` Divergence in `--mode chaos` (Seed 10)
 
