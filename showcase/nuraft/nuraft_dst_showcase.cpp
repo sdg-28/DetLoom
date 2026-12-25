@@ -21,7 +21,7 @@ using namespace detloom_nuraft;
 namespace {
 
 struct ShowcaseOptions {
-    std::string mode = "chaos"; // "chaos" | "replay" | "missing-fsync" | "snapshot-chaos"
+    std::string mode = "chaos"; // "chaos" | "replay" | "missing-fsync" | "snapshot-chaos" | "membership-chaos"
     uint64_t seed_start = 1;
     uint64_t num_seeds = 40;
     size_t threads = 1;
@@ -42,7 +42,7 @@ void print_usage(const char* prog) {
     std::cout
         << "DetLoom Real-World Showcase: Unmodified eBay/NuRaft Deterministic Simulation\n\n"
         << "Usage: " << prog << " [options]\n"
-        << "  --mode <chaos|replay|missing-fsync|snapshot-chaos>  Execution mode (default: chaos)\n"
+        << "  --mode <chaos|replay|missing-fsync|snapshot-chaos|membership-chaos>  Execution mode (default: chaos)\n"
         << "  --seed <N>                           Starting seed / replay seed (default: 1)\n"
         << "  --seeds <N>                          Number of seeds in campaign (default: 40)\n"
         << "  --threads <N>                        Worker threads for campaign (default: 1)\n"
@@ -98,9 +98,10 @@ bool parse_args(int argc, char** argv, ShowcaseOptions& opt) {
             print_usage(argv[0]);
             std::exit(0);
         } else if (arg == "--mode" && next_val(val)) {
-            if (val != "chaos" && val != "replay" && val != "missing-fsync" && val != "snapshot-chaos") {
+            if (val != "chaos" && val != "replay" && val != "missing-fsync" &&
+                val != "snapshot-chaos" && val != "membership-chaos") {
                 std::cerr << "Invalid --mode: " << val
-                          << " (expected chaos, replay, missing-fsync, or snapshot-chaos)\n";
+                          << " (expected chaos, replay, missing-fsync, snapshot-chaos, or membership-chaos)\n";
                 return false;
             }
             opt.mode = std::string(val);
@@ -169,7 +170,7 @@ bool parse_args(int argc, char** argv, ShowcaseOptions& opt) {
             return false;
         }
     }
-    if (opt.mode == "snapshot-chaos" && !opt.snapshot_distance_set) {
+    if ((opt.mode == "snapshot-chaos" || opt.mode == "membership-chaos") && !opt.snapshot_distance_set) {
         opt.snapshot_distance = 10;
     }
     if (opt.num_seeds - 1 > std::numeric_limits<uint64_t>::max() - opt.seed_start ||
@@ -239,6 +240,93 @@ Task client_workload_driver(HostContext& ctx, std::shared_ptr<ClusterEnv> env) {
     co_return;
 }
 
+Task membership_reconfig_driver(HostContext& ctx,
+                                std::shared_ptr<ClusterEnv> env,
+                                int32_t total_nodes) {
+    // Wait for initial 3-node cluster to elect a leader and commit a few logs.
+    co_await ctx.sleep(Duration::milliseconds(260));
+    while (ctx.is_alive()) {
+        co_await ctx.sleep(Duration::milliseconds(
+            static_cast<int64_t>(ctx.rng().range_u64(280, 480))));
+        if (!ctx.is_alive()) break;
+
+        nuraft::ptr<SimRaftServer> leader;
+        for (const auto& [nid, srv] : env->active_servers) {
+            (void)nid;
+            if (srv && srv->is_leader()) {
+                leader = srv;
+                break;
+            }
+        }
+        if (!leader) continue;
+
+        auto conf = leader->get_config();
+        if (!conf) continue;
+        std::vector<int32_t> current_ids;
+        for (const auto& sc : conf->get_servers()) {
+            if (sc) current_ids.push_back(sc->get_id());
+        }
+        std::vector<int32_t> absent_ids;
+        for (int32_t id = 1; id <= total_nodes; ++id) {
+            if (std::find(current_ids.begin(), current_ids.end(), id) == current_ids.end() &&
+                env->active_servers.count(id)) {
+                absent_ids.push_back(id);
+            }
+        }
+
+        const bool prefer_add = !absent_ids.empty() &&
+                                (current_ids.size() <= 3 || ctx.rng().chance(0.55));
+        if (prefer_add) {
+            const int32_t add_id = absent_ids[static_cast<size_t>(
+                ctx.rng().range_u64(0, absent_ids.size() - 1))];
+            const std::string ep = "n" + std::to_string(add_id);
+            nuraft::srv_config sc(add_id, ep);
+            try {
+                auto res = leader->add_srv(sc);
+                if (res) {
+                    res->when_ready(
+                        [env, add_id](nuraft::cmd_result<nuraft::ptr<nuraft::buffer>>& r,
+                                      nuraft::ptr<std::exception>& err) {
+                            if (!err && r.get_accepted() &&
+                                r.get_result_code() == nuraft::cmd_result_code::OK) {
+                                ++env->total_srv_added;
+                                env->sim.mark_reached("nuraft_srv_added");
+                                env->sim.trace().record(
+                                    env->sim.now(), TraceKind::Note, "reconfig",
+                                    "n" + std::to_string(add_id), "ADD_SRV_OK");
+                            }
+                        });
+                }
+            } catch (const NuRaftSystemExitException&) {
+                co_return;
+            }
+        } else if (current_ids.size() > 3) {
+            const int32_t rem_id = current_ids[static_cast<size_t>(
+                ctx.rng().range_u64(0, current_ids.size() - 1))];
+            try {
+                auto res = leader->remove_srv(rem_id);
+                if (res) {
+                    res->when_ready(
+                        [env, rem_id](nuraft::cmd_result<nuraft::ptr<nuraft::buffer>>& r,
+                                      nuraft::ptr<std::exception>& err) {
+                            if (!err && r.get_accepted() &&
+                                r.get_result_code() == nuraft::cmd_result_code::OK) {
+                                ++env->total_srv_removed;
+                                env->sim.mark_reached("nuraft_srv_removed");
+                                env->sim.trace().record(
+                                    env->sim.now(), TraceKind::Note, "reconfig",
+                                    "n" + std::to_string(rem_id), "REM_SRV_OK");
+                            }
+                        });
+                }
+            } catch (const NuRaftSystemExitException&) {
+                co_return;
+            }
+        }
+    }
+    co_return;
+}
+
 FaultSchedule build_chaos_schedule(uint64_t seed, int32_t num_nodes,
                                    int64_t duration_ms, const std::string& mode) {
     Rng rng(seed ^ 0x9E3779B97F4A7C15ULL);
@@ -262,7 +350,7 @@ FaultSchedule build_chaos_schedule(uint64_t seed, int32_t num_nodes,
         chaos.max_restart_delay = Duration::milliseconds(180);
         return generate_fault_schedule(rng, hosts, chaos);
     }
-    if (mode == "snapshot-chaos") {
+    if (mode == "snapshot-chaos" || mode == "membership-chaos") {
         auto join_csv = [](const std::vector<std::string>& v, size_t b, size_t e) {
             std::string out;
             for (size_t i = b; i < e; ++i) {
@@ -429,9 +517,12 @@ std::shared_ptr<ClusterEnv> setup_nuraft_scenario(Sim& sim,
 
     auto env = std::make_shared<ClusterEnv>(sim);
 
-    std::vector<std::pair<int32_t, std::string>> members;
-    for (int32_t i = 1; i <= opt.nodes; ++i) {
-        members.emplace_back(i, "n" + std::to_string(i));
+    const bool membership_mode = (opt.mode == "membership-chaos");
+    const int32_t initial_members_count =
+        (membership_mode && opt.nodes >= 4) ? 3 : opt.nodes;
+    std::vector<std::pair<int32_t, std::string>> initial_members;
+    for (int32_t i = 1; i <= initial_members_count; ++i) {
+        initial_members.emplace_back(i, "n" + std::to_string(i));
     }
 
     NuRaftClusterConfig cluster_cfg;
@@ -442,21 +533,39 @@ std::shared_ptr<ClusterEnv> setup_nuraft_scenario(Sim& sim,
     cluster_cfg.durable_fsync = durable_fsync;
     cluster_cfg.verbose = opt.verbose;
 
-    for (const auto& [id, name] : members) {
-        sim.register_host(name, [id, members, env, cluster_cfg](HostContext& ctx) {
-            return run_nuraft_node(ctx, id, members, env, cluster_cfg);
+    for (int32_t id = 1; id <= opt.nodes; ++id) {
+        const std::string name = "n" + std::to_string(id);
+        NuRaftClusterConfig node_cfg = cluster_cfg;
+        std::vector<std::pair<int32_t, std::string>> node_members;
+        if (id <= initial_members_count) {
+            node_members = initial_members;
+        } else {
+            node_members = {{id, name}};
+            node_cfg.skip_initial_election_timeout = true;
+        }
+        sim.register_host(name, [id, node_members, env, node_cfg](HostContext& ctx) {
+            return run_nuraft_node(ctx, id, node_members, env, node_cfg);
         });
     }
 
     sim.register_host("client", [env](HostContext& ctx) {
         return client_workload_driver(ctx, env);
     });
+    if (membership_mode) {
+        const int32_t total_nodes = opt.nodes;
+        sim.register_host("reconfig", [env, total_nodes](HostContext& ctx) {
+            return membership_reconfig_driver(ctx, env, total_nodes);
+        });
+    }
 
     sim.expect_sometimes("nuraft_leader_elected");
     sim.expect_sometimes("nuraft_app_commit");
     if (opt.mode == "snapshot-chaos" && opt.snapshot_distance > 0) {
         sim.expect_sometimes("nuraft_snapshot_created");
         sim.expect_sometimes("nuraft_snapshot_applied");
+    }
+    if (membership_mode && opt.nodes >= 4) {
+        sim.expect_sometimes("nuraft_srv_added");
     }
 
     sim.add_invariant("AdapterError", [env](const Sim&) { return env->storage_errors.adapter_error; });
@@ -590,6 +699,14 @@ int main(int argc, char** argv) {
                   << (created_it != summary.coverage_counts.end() ? created_it->second : 0)
                   << " | applied: "
                   << (applied_it != summary.coverage_counts.end() ? applied_it->second : 0) << "\n";
+    }
+    if (opt.mode == "membership-chaos") {
+        auto add_it = summary.coverage_counts.find("nuraft_srv_added");
+        auto rem_it = summary.coverage_counts.find("nuraft_srv_removed");
+        std::cout << "  Reconfig events  : added="
+                  << (add_it != summary.coverage_counts.end() ? add_it->second : 0)
+                  << " | removed="
+                  << (rem_it != summary.coverage_counts.end() ? rem_it->second : 0) << "\n";
     }
 
     if (!summary.determinism_ok) {

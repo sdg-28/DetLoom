@@ -56,6 +56,10 @@ else()
     endif()
 endif()
 
+# Exercise dynamic membership changes (add_srv / remove_srv) with snapshot_distance=0.
+check_cli(0 "Reconfig events  : added=[1-9]" --mode membership-chaos --snapshot-distance 0
+    --seeds 3 --threads 2 --no-shrink)
+
 set(trace "${CMAKE_CURRENT_BINARY_DIR}/short-replay.jsonl")
 file(REMOVE "${trace}")
 check_cli(0 "REPLAY MATCH" --mode replay --duration-ms 500 --trace-out "${trace}")

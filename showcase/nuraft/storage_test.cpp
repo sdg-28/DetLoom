@@ -190,5 +190,30 @@ int main() {
         exit_errors.adapter_error.has_value()) {
         return 21;
     }
+
+    // N3_removed_from_cluster (-3) is expected shutdown on remove_srv() — must unwind
+    // cleanly without setting fatal_exit or adapter_error.
+    StorageErrors n3_errors;
+    VirtualDiskStateMgr n3_smgr(2, members, host, true, n3_errors);
+    bool n3_trapped = false;
+    try {
+        n3_smgr.system_exit(nuraft::raft_err::N3_removed_from_cluster);
+    } catch (const NuRaftSystemExitException& ex) {
+        n3_trapped = (ex.node_id == 2 && ex.exit_code == nuraft::raft_err::N3_removed_from_cluster);
+    }
+    if (!n3_trapped || n3_errors.fatal_exit.has_value() ||
+        n3_errors.adapter_error.has_value() || n3_errors.nodes_removed != 1) {
+        return 27;
+    }
+
+    // N22_unrecoverable_isolation (-22) is a non-fatal advisory (NuRaft does not call _sys_exit)
+    // and must return cleanly without throwing or flagging fatal_exit.
+    StorageErrors n22_errors;
+    VirtualDiskStateMgr n22_smgr(3, members, host, true, n22_errors);
+    n22_smgr.system_exit(nuraft::raft_err::N22_unrecoverable_isolation);
+    if (n22_smgr.aborted() || n22_errors.fatal_exit.has_value() ||
+        n22_errors.adapter_error.has_value()) {
+        return 28;
+    }
     return 0;
 }

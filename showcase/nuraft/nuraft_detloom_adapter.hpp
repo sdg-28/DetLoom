@@ -40,6 +40,12 @@ inline std::string msg_type_short(nuraft::msg_type t) {
         case nuraft::msg_type::add_server_response:           return "ADD_R";
         case nuraft::msg_type::remove_server_request:         return "REM";
         case nuraft::msg_type::remove_server_response:        return "REM_R";
+        case nuraft::msg_type::sync_log_request:              return "SYNC";
+        case nuraft::msg_type::sync_log_response:             return "SYNC_R";
+        case nuraft::msg_type::join_cluster_request:          return "JOIN";
+        case nuraft::msg_type::join_cluster_response:         return "JOIN_R";
+        case nuraft::msg_type::leave_cluster_request:         return "LEAVE";
+        case nuraft::msg_type::leave_cluster_response:        return "LEAVE_R";
         default:                                              return "MSG";
     }
 }
@@ -70,8 +76,8 @@ public:
     SimRaftServer(nuraft::context* ctx, const init_options& opt)
         : nuraft::raft_server(ctx, opt) {}
 
-    void start_deterministic() {
-        start_server(false);
+    void start_deterministic(bool skip_initial_election_timeout = false) {
+        start_server(skip_initial_election_timeout);
     }
 
     void exec_commit() {
@@ -298,6 +304,7 @@ private:
 // Crash-consistent NuRaft log_store backed by DetLoom's VirtualDisk.
 struct StorageErrors : detloom::storage::FaultClassification {
     std::optional<std::string> fatal_exit;
+    uint64_t nodes_removed = 0;
 };
 
 class FramedStorage {
@@ -625,10 +632,17 @@ public:
     nuraft::int32 server_id() override { return my_id_; }
 
     void system_exit(const int exit_code) override {
-        // Intercept NuRaft's fatal system_exit() before upstream calls `_sys_exit(-1)` (::exit(-1)),
-        // recording it as a deterministic NuRaftFatalExit invariant violation for replay & ddmin.
+        // Intercept NuRaft's system_exit() before upstream calls `_sys_exit(-1)` (::exit(-1)).
+        // N3_removed_from_cluster (-3) is NuRaft's expected shutdown signal after remove_srv();
+        // N22_unrecoverable_isolation (-22) is a non-fatal isolation advisory (no _sys_exit(-1));
+        // all other codes are recorded as a deterministic NuRaftFatalExit invariant violation.
+        if (exit_code == nuraft::raft_err::N22_unrecoverable_isolation) {
+            return;
+        }
         aborted_ = true;
-        if (!errors_.fatal_exit) {
+        if (exit_code == nuraft::raft_err::N3_removed_from_cluster) {
+            ++errors_.nodes_removed;
+        } else if (!errors_.fatal_exit) {
             std::ostringstream oss;
             oss << "node n" << my_id_ << " invoked system_exit(" << exit_code << ")";
             if (exit_code <= 0 && exit_code >= nuraft::raft_err::N23_precommit_order_inversion) {
@@ -703,6 +717,8 @@ struct ClusterEnv {
     uint64_t leader_elections = 0;
     uint64_t total_snapshots_created = 0;
     uint64_t total_snapshots_applied = 0;
+    uint64_t total_srv_added = 0;
+    uint64_t total_srv_removed = 0;
 
     void record_commit(int32_t node_id, uint64_t log_idx, uint64_t term,
                        const std::string& payload) {
@@ -1328,6 +1344,7 @@ struct NuRaftClusterConfig {
     int32_t snapshot_distance = 0; // 0 disables snapshots (preserves core log-replication baselines)
     int32_t reserved_log_items = 100000;
     bool durable_fsync = true;
+    bool skip_initial_election_timeout = false;
     bool verbose = false;
 };
 
@@ -1382,7 +1399,10 @@ inline detloom::Task run_nuraft_node(detloom::HostContext& ctx,
     auto* raft_ctx = new nuraft::context(
         state_mgr, sm, rpc_ep, logger, rpc_ep, timer, params, &env->global_mgr);
 
-    nuraft::raft_server::init_options opt(false, false, true);
+    const bool skip_initial_election =
+        cfg.skip_initial_election_timeout &&
+        (!state_mgr->load_config() || state_mgr->load_config()->get_servers().size() <= 1);
+    nuraft::raft_server::init_options opt(skip_initial_election, false, true);
     opt.raft_callback_ = [env, node_id, weak_srv](nuraft::cb_func::Type type,
                                                   nuraft::cb_func::Param* /*param*/) {
         if (type == nuraft::cb_func::Type::BecomeLeader) {
@@ -1402,7 +1422,7 @@ inline detloom::Task run_nuraft_node(detloom::HostContext& ctx,
     nuraft::ptr<nuraft::msg_handler> mh = server;
     rpc_ep->listen(mh);
     try {
-        server->start_deterministic();
+        server->start_deterministic(skip_initial_election);
     } catch (const NuRaftSystemExitException&) {
         co_return;
     }
@@ -1470,7 +1490,9 @@ inline detloom::Task run_nuraft_node(detloom::HostContext& ctx,
             if (req->get_type() == nuraft::msg_type::pre_vote_request) {
                 server->sync_virtual_hb_elapsed(timer->is_virtual_hb_expired());
             } else if (req->get_type() == nuraft::msg_type::append_entries_request ||
-                       req->get_type() == nuraft::msg_type::install_snapshot_request) {
+                       req->get_type() == nuraft::msg_type::install_snapshot_request ||
+                       req->get_type() == nuraft::msg_type::join_cluster_request ||
+                       req->get_type() == nuraft::msg_type::sync_log_request) {
                 if (req->get_term() >= server->get_term()) {
                     timer->mark_valid_hb_received();
                 }
