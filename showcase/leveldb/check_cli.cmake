@@ -53,3 +53,10 @@ if(NOT output MATCHES "REPLAY MATCH" OR NOT output MATCHES "Reduced ops:" OR
    NOT output MATCHES "does not exist")
     message(FATAL_ERROR "Unexpected missing-dir-sync output:\n${output}")
 endif()
+
+# Verify overlapping GetSnapshot() MVCC isolation across CompactRange + live crashes.
+check_cli(0 "No crash-consistency violations found" --mode snapshot-mvcc --seeds 20 --ops 40)
+if(NOT output MATCHES "mvcc_snapshots=[1-9]" OR NOT output MATCHES "mvcc_checks=[1-9]" OR
+   NOT output MATCHES "compactions=[1-9]")
+    message(FATAL_ERROR "Expected non-zero LevelDB snapshot-mvcc coverage:\n${output}")
+endif()

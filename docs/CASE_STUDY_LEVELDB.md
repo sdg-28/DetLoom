@@ -11,7 +11,7 @@ To keep claims aligned with directly verifiable evidence:
 | Statement | Status in This Repository |
 | --- | --- |
 | Unmodified `google/leveldb` at pinned commit `99b3c03b3284f5886f9ef9a4ef703d57373e61be` is compiled verbatim | **Verified** (`showcase/leveldb/CMakeLists.txt`, `GIT_SHALLOW FALSE`, 0 upstream files edited) |
-| Randomized crash-consistency fuzzing across 200 seeds (`--ops 60`) passes with zero false positives under durable metadata | **Verified** (200/200 passed: 2,268 crashes, 1,222 compactions, 486 `op_seq` cuts, 562 torn WALs, 543 unsynced rollbacks) |
+| Randomized crash-consistency fuzzing across 200 seeds (`--ops 60`) + 100-seed `GetSnapshot()` MVCC + `CompactRange` campaign pass with zero false positives under durable metadata | **Verified** (200/200 crash fuzz: 2,268 crashes, 1,222 compactions, 486 `op_seq` cuts, 562 torn WALs; 100/100 `snapshot-mvcc`: 530 pinned snapshots, 1,575 checksum-verified MVCC checks across 516 compactions and 545 crashes) |
 | Injected durability faults (`missing-wal-sync`, `missing-dir-sync`) are deterministically caught, shrunk via `ddmin`, and exported to JSONL | **Verified** (Ubuntu GCC Release, Ubuntu GCC ASan+UBSan, Windows MSVC Release `/W4 /WX`, Windows MinGW GCC) |
 | Full OS thread-scheduling determinism for LevelDB's background compaction thread | **Not claimed** (see modeling notes below) |
 
@@ -74,6 +74,7 @@ python3 tools/render_trace.py leveldb_wal_bug.jsonl -o leveldb_wal_bug.html
 | Scenario | Result | Key Metrics |
 | --- | --- | --- |
 | `--mode fuzz --seeds 200 --ops 60` | **200 / 200 PASSED** | 2,268 crashes, 1,222 compactions, 486 `op_seq` cuts, 562 torn WALs, 543 unsynced rollbacks (0 false positives) |
+| `--mode snapshot-mvcc --seeds 100 --ops 45` | **100 / 100 PASSED** | 530 overlapping `GetSnapshot()` pins, 1,575 `verify_checksums=true` MVCC isolation checks across 516 `CompactRange` runs and 545 crashes, 107 torn WALs |
 | `--mode missing-wal-sync` (Seed 1) | **Caught & Shrunk** | `CrashConsistencyViolation`, `[REPLAY MATCH]`, `ddmin` **25 → 2 ops** (27 trials), JSONL rendered to HTML |
 | `--mode missing-dir-sync` (Seed 1) | **Caught & Shrunk** | Atomic `CURRENT` rollback (`torn_wals=0`, `db: does not exist`), `[REPLAY MATCH]`, `ddmin` **25 → 1 op** (5 trials) |
 

@@ -221,6 +221,26 @@ python3 tools/render_trace.py nuraft_seed10.jsonl -o nuraft_seed10.html
      [ERRO] last log idx 11, snp last log idx 10 [handle_snapshot_sync.cxx:127]
      ```
 
+4. **End-to-End Real Asio TCP Verification (`showcase/nuraft/native_pr657_asio_repro.cxx`)**:
+   - To eliminate even the FakeNetwork gap, [`showcase/nuraft/native_pr657_asio_repro.cxx`](../showcase/nuraft/native_pr657_asio_repro.cxx) runs **3 unmodified `nuraft::raft_launcher` nodes communicating over real `127.0.0.1:21101..21103` kernel TCP sockets via unmodified `nuraft::asio_service` and real OS threads** (zero DetLoom, zero FakeNetwork, using `asio_service::options::read_req_meta_` to model the network partition).
+   - Verified verbatim on unmodified `eBay/NuRaft @ 063bb93e` + standalone `asio-1-24-0`:
+     - **`n8` over real `127.0.0.1` TCP**:
+       ```text
+       [step4] S1 received chunk 0 (is_receiving_snapshot=1, next_slot=18); isolated S2 mid-snapshot!
+       [S1 L3 handle_append_entries:844] appended extra order RECEIVING_SNAPSHOT
+       [S3 L2 create_append_entries_req:498] Peer's lastLogIndex is too large 17 v.s. 14,
+       [REAL_ASIO_TCP_FATAL_EXIT] node=S3 exit_code=-8
+       EXIT_CODE=-1
+       ```
+     - **`n16` over real `127.0.0.1` TCP**:
+       ```text
+       [step4] S1 received chunk 0 (is_receiving_snapshot=1, next_slot=13); isolated S2 mid-snapshot!
+       [S1 L3 handle_append_entries:844] appended extra order RECEIVING_SNAPSHOT
+       [S3 L2 create_sync_snapshot_req:121] system is running into fatal errors, failed to find a snapshot for peer 1 (snapshot null: 0, snapshot doesn't contais lastLogIndex: 1)
+       [REAL_ASIO_TCP_FATAL_EXIT] node=S3 exit_code=-16
+       EXIT_CODE=-1
+       ```
+
 ### 4.2 `RaftStateMachineSafety` Divergence in `--mode chaos` (Seed 10)
 
 Inspecting `eBay/NuRaft @ 063bb93e5d56200e75209c7651de39e44bfc2694` highlights two candidate mechanisms consistent with the observed `log_idx=217` divergence (and matching the mechanisms confirmed in [ClickHouse#134150](https://github.com/ClickHouse/ClickHouse/issues/134150)):

@@ -36,7 +36,7 @@ using detloom::TraceKind;
 using detloom::VirtualDisk;
 
 struct FuzzOptions {
-    std::string mode = "fuzz"; // "fuzz" | "replay" | "missing-wal-sync" | "missing-dir-sync"
+    std::string mode = "fuzz"; // "fuzz" | "replay" | "missing-wal-sync" | "missing-dir-sync" | "snapshot-mvcc"
     uint64_t seed_start = 1;
     uint64_t num_seeds = 25;
     size_t num_ops = 36;
@@ -49,7 +49,7 @@ void print_usage(const char* prog) {
     std::cout
         << "DetLoom LevelDB Automated Crash-Consistency Fuzzer (Unmodified google/leveldb 1.23)\n\n"
         << "Usage: " << prog << " [options]\n"
-        << "  --mode <fuzz|replay|missing-wal-sync|missing-dir-sync>  Mode (default: fuzz)\n"
+        << "  --mode <fuzz|replay|missing-wal-sync|missing-dir-sync|snapshot-mvcc>  Mode (default: fuzz)\n"
         << "  --seed <N>                                              Start/replay seed (default: 1)\n"
         << "  --seeds <N>                                             Number of seeds (default: 25)\n"
         << "  --ops <N>                                               Operations per seed (default: 36)\n"
@@ -85,7 +85,8 @@ bool parse_args(int argc, char** argv, FuzzOptions& opt) {
             std::exit(0);
         } else if (arg == "--mode" && next_val(val)) {
             if (val != "fuzz" && val != "replay" &&
-                val != "missing-wal-sync" && val != "missing-dir-sync") {
+                val != "missing-wal-sync" && val != "missing-dir-sync" &&
+                val != "snapshot-mvcc") {
                 std::cerr << "Invalid --mode: " << val << "\n";
                 return false;
             }
@@ -135,7 +136,9 @@ enum class OpKind : uint8_t {
     Batch,
     Compact,
     CrashLive,
-    CrashAtOpSeq
+    CrashAtOpSeq,
+    SnapshotToggle, // snapshot-mvcc: acquire or verify+release a pinned LevelDB GetSnapshot()
+    SnapshotVerify  // snapshot-mvcc: verify pinned GetSnapshot() still matches historical state
 };
 
 struct BatchMutation {
@@ -151,6 +154,7 @@ struct WorkloadOp {
     double torn_write_rate = 0.0;
     double crash_reorder_rate = 0.0;
     uint32_t cut_selector = 0; // Deterministic selector for intermediate op_seq cut
+    uint8_t snap_slot = 0;
 
     std::string describe() const {
         std::ostringstream oss;
@@ -182,6 +186,12 @@ struct WorkloadOp {
                     << ", torn=" << std::fixed << std::setprecision(2) << torn_write_rate
                     << ", reorder=" << crash_reorder_rate << ")";
                 break;
+            case OpKind::SnapshotToggle:
+                oss << "snapshot_toggle(s" << static_cast<unsigned>(snap_slot) << ")";
+                break;
+            case OpKind::SnapshotVerify:
+                oss << "snapshot_verify(s" << static_cast<unsigned>(snap_slot) << ")";
+                break;
         }
         return oss.str();
     }
@@ -199,7 +209,8 @@ std::string make_value(uint64_t seq, size_t len) {
 }
 
 std::vector<WorkloadOp> generate_workload(uint64_t seed, size_t num_ops,
-                                          bool missing_dir_sync_mode) {
+                                          bool missing_dir_sync_mode,
+                                          bool snapshot_mvcc_mode = false) {
     Rng rng(seed ^ 0xA0761D6478BD642FULL);
     std::vector<WorkloadOp> ops;
     ops.reserve(num_ops);
@@ -212,6 +223,41 @@ std::vector<WorkloadOp> generate_workload(uint64_t seed, size_t num_ops,
     for (size_t i = 0; i < num_ops; ++i) {
         WorkloadOp op;
         const uint64_t roll = rng.range_u64(0, 99);
+        if (snapshot_mvcc_mode) {
+            if (roll < 24) {
+                op.kind = OpKind::Put;
+                op.sync = rng.chance(0.65);
+                const size_t vlen = static_cast<size_t>(rng.range_u64(32, 4096));
+                op.mutations.push_back({false, rand_key(), make_value(val_seq++, vlen)});
+            } else if (roll < 36) {
+                op.kind = OpKind::Delete;
+                op.sync = rng.chance(0.65);
+                op.mutations.push_back({true, rand_key(), {}});
+            } else if (roll < 50) {
+                op.kind = OpKind::Batch;
+                op.sync = rng.chance(0.65);
+                const size_t cnt = static_cast<size_t>(rng.range_u64(2, 4));
+                for (size_t m = 0; m < cnt; ++m) {
+                    const bool del = rng.chance(0.30);
+                    const size_t vlen = del ? 0 : static_cast<size_t>(rng.range_u64(64, 2048));
+                    op.mutations.push_back({del, rand_key(), del ? std::string{} : make_value(val_seq++, vlen)});
+                }
+            } else if (roll < 66) {
+                op.kind = OpKind::SnapshotToggle;
+                op.snap_slot = static_cast<uint8_t>(rng.range_u64(0, 1));
+            } else if (roll < 78) {
+                op.kind = OpKind::SnapshotVerify;
+                op.snap_slot = static_cast<uint8_t>(rng.range_u64(0, 1));
+            } else if (roll < 90) {
+                op.kind = OpKind::Compact;
+            } else {
+                op.kind = OpKind::CrashLive;
+                op.torn_write_rate = 1.0;
+                op.crash_reorder_rate = rng.chance(0.5) ? 0.5 : 0.0;
+            }
+            ops.push_back(std::move(op));
+            continue;
+        }
         if (roll < 36) {
             op.kind = OpKind::Put;
             op.sync = rng.chance(0.55);
@@ -269,9 +315,12 @@ KvMap apply_mutations(const KvMap& base, const std::vector<BatchMutation>& muts)
     return next;
 }
 
-KvMap read_full_db(DB& db) {
+KvMap read_full_db(DB& db, const Snapshot* snap = nullptr) {
     KvMap out;
-    std::unique_ptr<Iterator> it(db.NewIterator(ReadOptions{}));
+    ReadOptions ropt;
+    ropt.snapshot = snap;
+    ropt.verify_checksums = true;
+    std::unique_ptr<Iterator> it(db.NewIterator(ropt));
     for (it->SeekToFirst(); it->Valid(); it->Next()) {
         out.emplace(it->key().ToString(), it->value().ToString());
     }
@@ -322,6 +371,8 @@ struct RunOutcome {
     uint64_t torn_wals = 0;
     uint64_t op_seq_cuts_tested = 0;
     uint64_t unsynced_rollbacks = 0;
+    uint64_t mvcc_snapshots = 0;
+    uint64_t mvcc_checks = 0;
     uint64_t trace_events = 0;
     uint64_t trace_fingerprint = 0;
 
@@ -331,7 +382,8 @@ struct RunOutcome {
                unsynced_writes == o.unsynced_writes && crashes == o.crashes &&
                compactions == o.compactions && torn_wals == o.torn_wals &&
                op_seq_cuts_tested == o.op_seq_cuts_tested &&
-               unsynced_rollbacks == o.unsynced_rollbacks;
+               unsynced_rollbacks == o.unsynced_rollbacks &&
+               mvcc_snapshots == o.mvcc_snapshots && mvcc_checks == o.mvcc_checks;
     }
 };
 
@@ -344,6 +396,7 @@ RunOutcome execute_workload(uint64_t seed,
     Sim sim(seed, record_trace);
     const bool omit_wal_sync = (mode == "missing-wal-sync");
     const bool durable_metadata = (mode != "missing-dir-sync");
+    const bool snapshot_mvcc = (mode == "snapshot-mvcc");
 
     sim.trace().record(TimePoint::epoch(), TraceKind::SimStart, "leveldb", {},
                        "seed=" + std::to_string(seed) + " mode=" + mode);
@@ -400,6 +453,48 @@ RunOutcome execute_workload(uint64_t seed,
         out.violation = "AdapterError: initial DB::Open failed: " + open_status.ToString();
         return out;
     }
+
+    const Snapshot* active_snaps[2] = {nullptr, nullptr};
+    KvMap snap_expected[2];
+    auto release_all_snapshots = [&]() {
+        for (int s = 0; s < 2; ++s) {
+            if (active_snaps[s] && db) {
+                db->ReleaseSnapshot(active_snaps[s]);
+            }
+            active_snaps[s] = nullptr;
+            snap_expected[s].clear();
+        }
+    };
+    auto verify_active_snapshots = [&](size_t step_idx, const std::string& label) -> bool {
+        const TimePoint st_t = TimePoint::epoch() + Duration::milliseconds(static_cast<int64_t>(step_idx + 1));
+        for (int s = 0; s < 2; ++s) {
+            if (!active_snaps[s]) continue;
+            KvMap actual;
+            try {
+                actual = read_full_db(*db, active_snaps[s]);
+            } catch (const std::exception& e) {
+                out.ok = false;
+                out.failed_step = step_idx;
+                out.violation = std::string("CrashConsistencyViolation: snapshot read error (") +
+                                label + "): " + e.what();
+                sim.trace().record(st_t, TraceKind::InvariantFail, "CrashConsistencyViolation",
+                                   label, out.violation);
+                return false;
+            }
+            ++out.mvcc_checks;
+            if (actual != snap_expected[s]) {
+                out.ok = false;
+                out.failed_step = step_idx;
+                out.violation = "CrashConsistencyViolation: MVCC snapshot s" + std::to_string(s) +
+                                " violated after " + label + " (" +
+                                summarize_diff(snap_expected[s], actual) + ")";
+                sim.trace().record(st_t, TraceKind::InvariantFail, "CrashConsistencyViolation",
+                                   label, out.violation);
+                return false;
+            }
+        }
+        return true;
+    };
 
     auto verify_crash_image = [&](size_t step_idx, VirtualDisk& crashed_disk,
                                   double torn_rate, double reorder_rate,
@@ -552,8 +647,33 @@ RunOutcome execute_workload(uint64_t seed,
                 capture_enabled = false;
             }
             ++out.compactions;
+            if (snapshot_mvcc && !verify_active_snapshots(step, "compact_range")) {
+                break;
+            }
+        } else if (op.kind == OpKind::SnapshotToggle) {
+            const int s = static_cast<int>(op.snap_slot & 1U);
+            if (!active_snaps[s]) {
+                active_snaps[s] = db->GetSnapshot();
+                snap_expected[s] = history.back();
+                ++out.mvcc_snapshots;
+                if (!verify_active_snapshots(step, "snapshot_open")) {
+                    break;
+                }
+            } else {
+                if (!verify_active_snapshots(step, "snapshot_close")) {
+                    break;
+                }
+                db->ReleaseSnapshot(active_snaps[s]);
+                active_snaps[s] = nullptr;
+                snap_expected[s].clear();
+            }
+        } else if (op.kind == OpKind::SnapshotVerify) {
+            if (!verify_active_snapshots(step, "snapshot_verify")) {
+                break;
+            }
         } else if (op.kind == OpKind::CrashLive) {
             VirtualDisk image = disk_env->snapshot();
+            release_all_snapshots();
             db.reset();
             disk_env->drain();
             disk_env.reset();
@@ -581,6 +701,7 @@ RunOutcome execute_workload(uint64_t seed,
             } else {
                 // Fall back to a live crash if no intermediate compaction/metadata cut occurred yet.
                 VirtualDisk image = disk_env->snapshot();
+                release_all_snapshots();
                 db.reset();
                 disk_env->drain();
                 disk_env.reset();
@@ -592,13 +713,15 @@ RunOutcome execute_workload(uint64_t seed,
         }
     }
 
+    release_all_snapshots();
     db.reset();
     if (disk_env) {
         disk_env->drain();
         disk_env.reset();
     }
 
-    if (out.ok && (out.synced_writes == 0 || out.crashes == 0)) {
+    if (out.ok && (out.synced_writes == 0 || out.crashes == 0 ||
+                   (snapshot_mvcc && (out.mvcc_snapshots == 0 || out.mvcc_checks == 0)))) {
         out.inconclusive = true;
         out.inconclusive_reason = "insufficient workload coverage (synced_writes=" +
                                   std::to_string(out.synced_writes) + ", crashes=" +
@@ -714,6 +837,8 @@ int main(int argc, char** argv) {
     uint64_t total_torn_wals = 0;
     uint64_t total_op_seq_cuts = 0;
     uint64_t total_unsynced_rollbacks = 0;
+    uint64_t total_mvcc_snaps = 0;
+    uint64_t total_mvcc_checks = 0;
 
     std::optional<uint64_t> fail_seed;
     std::vector<WorkloadOp> fail_ops;
@@ -721,13 +846,15 @@ int main(int argc, char** argv) {
 
     for (uint64_t i = 0; i < opt.num_seeds; ++i) {
         const uint64_t seed = opt.seed_start + i;
-        auto ops = generate_workload(seed, opt.num_ops, missing_dir_sync);
+        auto ops = generate_workload(seed, opt.num_ops, missing_dir_sync, opt.mode == "snapshot-mvcc");
         RunOutcome r = execute_workload(seed, ops, opt.mode, false);
         total_crashes += r.crashes;
         total_compactions += r.compactions;
         total_torn_wals += r.torn_wals;
         total_op_seq_cuts += r.op_seq_cuts_tested;
         total_unsynced_rollbacks += r.unsynced_rollbacks;
+        total_mvcc_snaps += r.mvcc_snapshots;
+        total_mvcc_checks += r.mvcc_checks;
 
         if (!r.ok) {
             fail_seed = seed;
@@ -750,7 +877,12 @@ int main(int argc, char** argv) {
               << " compactions=" << total_compactions
               << " op_seq_cuts=" << total_op_seq_cuts
               << " torn_wals=" << total_torn_wals
-              << " unsynced_rollbacks=" << total_unsynced_rollbacks << "\n";
+              << " unsynced_rollbacks=" << total_unsynced_rollbacks;
+    if (opt.mode == "snapshot-mvcc") {
+        std::cout << " mvcc_snapshots=" << total_mvcc_snaps
+                  << " mvcc_checks=" << total_mvcc_checks;
+    }
+    std::cout << "\n";
 
     if (!fail_seed.has_value()) {
         if (inconclusive > 0 || total_crashes == 0) {
