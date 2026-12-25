@@ -1,8 +1,9 @@
 # Integrating Existing C++ Systems into DetLoom
 
-This guide summarizes the concrete integration patterns and pitfalls learned from bridging two unmodified production C++ codebases into DetLoom:
+This guide summarizes the concrete integration patterns and pitfalls learned from bridging three unmodified production C/C++ codebases into DetLoom:
 - **Consensus + Network + Storage**: [`eBay/NuRaft`](CASE_STUDY_NURAFT.md) (`showcase/nuraft/`)
-- **Storage Engine + Crash Recovery**: [`google/leveldb`](CASE_STUDY_LEVELDB.md) (`showcase/leveldb/`)
+- **LSM-Tree Storage Engine**: [`google/leveldb`](CASE_STUDY_LEVELDB.md) (`showcase/leveldb/`)
+- **B-Tree Relational SQL Engine (`DELETE` & `WAL`)**: [`SQLite 3.49.1`](CASE_STUDY_SQLITE.md) (`showcase/sqlite/`)
 
 ---
 
@@ -14,7 +15,7 @@ You do **not** need to rewrite an existing C++ codebase into C++20 coroutines to
 | --- | --- | --- |
 | Background worker / event loop (`global_mgr`, thread pool) | `Scheduler::schedule_host_now(host, cb)` | `DetLoomGlobalMgr` in `showcase/nuraft/nuraft_detloom_adapter.hpp` |
 | Timers & heartbeats (`delayed_task_scheduler`) | `Scheduler::schedule_host_after(host, delay, cb)` + `cancel_event(id)` | `DetLoomTimerScheduler` in `showcase/nuraft/nuraft_detloom_adapter.hpp` |
-| Synchronous storage (`log_store`, `Env`, `VFS`) | `HostDisk::*_sync` + `detloom/framed_storage.hpp` (`write_framed_file`, `read_framed_file`, `FaultClassification`) | `VirtualDiskLogStore` (`showcase/nuraft/`) & `DiskEnv` (`showcase/leveldb/disk_env.hpp`) |
+| Synchronous storage (`log_store`, `Env`, `sqlite3_vfs`) | `HostDisk::*_sync` / `VirtualDisk::*_sync` + `detloom/framed_storage.hpp` (`write_framed_file`, `read_framed_file`, `FaultClassification`) | `VirtualDiskLogStore` (`showcase/nuraft/`), `DiskEnv` (`showcase/leveldb/disk_env.hpp`), `DetLoomSqliteVfs` (`showcase/sqlite/sqlite_vfs.hpp`) |
 | Network / RPC (`rpc_client`, `rpc_listener`) | `HostContext::bind_udp` / `TcpStream` / `rpc::send_rpc` | `DetLoomRpcEndpoint` in `showcase/nuraft/nuraft_detloom_adapter.hpp` |
 | Failure schedule & workload shrinking | `shrink_fault_schedule` or generic `detloom::ddmin_shrink<T>` | `showcase/nuraft/nuraft_dst_showcase.cpp` & `showcase/leveldb/crash_fuzz.cpp` |
 
@@ -26,7 +27,7 @@ Include everything via the single umbrella header:
 
 ---
 
-## 2. Determinism Checklist (4 Real-World Traps)
+## 2. Determinism Checklist (5 Real-World Traps)
 
 Always verify determinism by running the same seed twice and checking `sim1.trace().fingerprint() == sim2.trace().fingerprint()` (and diagnosing any divergence with `python3 tools/trace_diff.py a.jsonl b.jsonl --context 3`).
 
@@ -34,6 +35,7 @@ Always verify determinism by running the same seed twice and checking `sim1.trac
 2. **Internal wall-clock backoffs and election guards**: Search the target codebase for `steady_clock`, `system_clock`, `gettimeofday`, and `chrono`. Disable internal wall-clock backoffs if the library exposes a hook (like NuRaft's `disable_reconn_backoff_`) or synchronize virtual elapsed time from `Scheduler::now()`.
 3. **Pointer-keyed container iteration**: Never iterate `std::map<T*, ...>` or `std::unordered_map<T*, ...>` when scheduling or canceling events — heap addresses vary under ASLR. Map raw pointers to monotonic integer sequence IDs (`std::map<uint64_t, EventId>`) for any ordered traversal.
 4. **Cross-STL `std::unordered_map` iteration order**: Even with deterministic integer keys, `std::unordered_map` bucket order differs between `libstdc++` (GCC), `libc++` (Clang/AppleClang), and MSVC STL. Scope cross-OS bit-exact fingerprint assertions to matching STLs when the unmodified third-party library iterates its own `std::unordered_map` internally.
+5. **Process-global library PRNGs**: Libraries like SQLite cache a process-global PRNG seeded from the **default** VFS (`sqlite3_vfs_find(0)->xRandomness`), causing consecutive runs in the same process (such as `replay` or `ddmin` trials) to diverge on random journal nonces. Register your deterministic VFS as default and reset the library PRNG at the start of every run (e.g., `sqlite3_randomness(0, 0)`).
 
 ---
 

@@ -185,3 +185,37 @@ jobs:
           cmake --build build-leveldb --config ${{ matrix.config }} --target leveldb_recovery leveldb_crash_fuzz --parallel
       - name: Verify crash recovery, CLI verdicts, and randomized crash fuzzing
         run: ctest --test-dir build-leveldb -C ${{ matrix.config }} -R '^detloom_leveldb_' --no-tests=error --timeout 120 --output-on-failure
+
+  sqlite-showcase:
+    name: SQLite 3 VFS Showcase (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Ubuntu GCC Release
+            os: ubuntu-latest
+            build_type: Release
+            sanitizers: "OFF"
+          - name: Ubuntu GCC ASan+UBSan
+            os: ubuntu-latest
+            build_type: RelWithDebInfo
+            sanitizers: "ON"
+          - name: Windows MSVC Release
+            os: windows-latest
+            build_type: Release
+            sanitizers: "OFF"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure & Build Unmodified SQLite 3.49.1 VFS Showcase
+        shell: bash
+        env:
+          MSYS_NO_PATHCONV: 1
+        run: |
+          cmake -S . -B build-sqlite -DCMAKE_BUILD_TYPE=${{ matrix.build_type }} -DDETLOOM_WERROR=ON -DDETLOOM_SANITIZERS=${{ matrix.sanitizers }} -DDETLOOM_BUILD_SQLITE_SHOWCASE=ON
+          cmake --build build-sqlite --config ${{ matrix.build_type }} --target sqlite_crash_fuzz --parallel
+
+      - name: Verify SQLite DELETE/WAL crash fuzzing, bit-exact replay, and ddmin
+        shell: bash
+        run: ctest --test-dir build-sqlite -C ${{ matrix.build_type }} -R '^detloom_sqlite_' --no-tests=error --timeout 120 --output-on-failure

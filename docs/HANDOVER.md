@@ -2,8 +2,8 @@
 
 - **Project**: DetLoom (Zero-Dependency C++20 Deterministic Simulation Testing Library)
 - **Local Path**: `D:\Workspace\SimLoom`
-- **Status**: v1.0.0 + Phase 1 (`eBay/NuRaft @ 063bb93e`) CI green + Phase 2 (`google/leveldb @ 99b3c03b`) CI green + 2026-12-24 adversarial review fixes, `detloom::ddmin_shrink<T>`, and `docs/CASE_STUDY_LEVELDB.md` (local rebuild & CTest re-run pending)
-- **Last Updated**: 2026-12-24
+- **Status**: v1.0.0 + Phase 1 (`eBay/NuRaft @ 063bb93e`, upstream Issue `eBay/NuRaft#695`, dynamic membership chaos) CI green + Phase 2 (`google/leveldb @ 99b3c03b`) CI green + Phase 3 (`SQLite 3.49.1` VFS crash-consistency fuzzer, `detloom/framed_storage.hpp`) locally verified & wired into CI
+- **Last Updated**: 2026-12-25
 
 ## Current working tree
 
@@ -89,24 +89,27 @@ The following results describe earlier source snapshots. Their counts and finger
 
 ## Asset Inventory
 
-- `CMakeLists.txt`: CMake 3.16+ C++20 static library, `target_compile_features(detloom PUBLIC cxx_std_20)`, `DETLOOM_WERROR`, `DETLOOM_SANITIZERS`, `DETLOOM_BUILD_TESTS`, `DETLOOM_BUILD_EXAMPLES`, `DETLOOM_BUILD_NURAFT_SHOWCASE`, `DETLOOM_BUILD_LEVELDB_SHOWCASE`, `detloom::detloom` alias + install config
+- `CMakeLists.txt`: CMake 3.16+ C++20 static library, `target_compile_features(detloom PUBLIC cxx_std_20)`, `DETLOOM_WERROR`, `DETLOOM_SANITIZERS`, `DETLOOM_BUILD_TESTS`, `DETLOOM_BUILD_EXAMPLES`, `DETLOOM_BUILD_NURAFT_SHOWCASE`, `DETLOOM_BUILD_LEVELDB_SHOWCASE`, `DETLOOM_BUILD_SQLITE_SHOWCASE`, `detloom::detloom` alias + install config
 - `cmake/DetLoomConfig.cmake.in`: CMake package config template
-- `.github/workflows/ci.yml`: Ubuntu (GCC/Clang + ASan/UBSan consumer + NuRaft & LevelDB showcase jobs), Windows (MSVC), macOS CI matrix
-- `README.md`: Architecture overview, NuRaft & LevelDB showcases, non-coroutine adoption guide, CMake options, CLI demo usage
-- `docs/CASE_STUDY_NURAFT.md`: Full NuRaft root-cause write-up, determinism traps, modeling notes, `ddmin` output, and verdict classification
+- `.github/workflows/ci.yml`: Ubuntu (GCC/Clang + ASan/UBSan consumer + NuRaft, LevelDB, and SQLite showcase jobs), Windows (MSVC), macOS CI matrix
+- `README.md`: Architecture overview, NuRaft, LevelDB & SQLite showcases, non-coroutine adoption guide, CMake options, CLI demo usage
+- `docs/CASE_STUDY_NURAFT.md`: Full NuRaft root-cause write-up, `eBay/NuRaft#695` (`N8`/`N16`), dynamic membership chaos, determinism traps, modeling notes, `ddmin` output, and verdict classification
 - `docs/CASE_STUDY_LEVELDB.md`: LevelDB crash-consistency fuzzer architecture, prefix-atomic oracle, modeling boundaries, and `VirtualDisk` POSIX rename findings
-- `docs/INTEGRATION_GUIDE.md`: Practical guide for adopting DetLoom in existing C++ systems (integration seams, 4 determinism traps, crash-consistent storage checklist, `ddmin_shrink<T>`, and CI hygiene)
+- `docs/CASE_STUDY_SQLITE.md`: SQLite 3.49.1 `sqlite3_vfs` architecture, `FULL` vs `EXTRA` directory-unlink durability analysis, 200-seed `DELETE`+`WAL` metrics, and modeling boundaries
+- `docs/INTEGRATION_GUIDE.md`: Practical guide for adopting DetLoom in existing C/C++ systems (integration seams, 5 determinism traps, crash-consistent storage checklist, `ddmin_shrink<T>`, and CI hygiene)
 - `docs/HANDOVER.md`: This handover document
 - `include/detloom/`:
   - `detloom.hpp` (umbrella header)
+  - `framed_storage.hpp` (reusable FNV-1a framed atomic storage + `FaultClassification` helper)
   - `time.hpp`, `rng.hpp`, `task.hpp` (`CancelHookSlot`, `Task`, `ValueTask<T>`), `scheduler.hpp` (`cancel_event`), `trace.hpp` (FNV-1a payload hashing)
   - `network.hpp` (UDP + exact bandwidth math + link FIFO queueing), `tcp.hpp` (TCP), `rpc.hpp` (symmetric framed RPC + truncated EOF detection)
   - `disk.hpp` (`VirtualDisk` + `HostDisk` async & liveness-guarded `*_sync` APIs, paired POSIX `atomic_rename`, dirty-extent torn writes, O(1) append), `chaos.hpp` (`FaultAction::PartitionGroup`, generic `ddmin_shrink<T>`, Chaos + `shrink_fault_schedule`), `profiles.hpp` (FaultProfile + Swarm + `try_load_seed_corpus`)
   - `async.hpp` (`Channel`, `Notify`, `CancellationToken`, claim-guarded cancellation-safe `when_any`)
   - `linearizability.hpp` (`LinearizabilityChecker` + `LinearizabilityStatus`), `sim.hpp` (`Sim` + `RunStatus` + `DeterminismStatus` + `HostContext` + Campaign)
 - `src/`: `sim.cpp`, `tcp.cpp`, `disk.cpp`, `chaos.cpp`, `profiles.cpp`, `linearizability.cpp`
-- `showcase/nuraft/`: `CMakeLists.txt`, `nuraft_detloom_adapter.hpp`, `nuraft_dst_showcase.cpp`, `check_cli.cmake`
+- `showcase/nuraft/`: `CMakeLists.txt`, `nuraft_detloom_adapter.hpp`, `nuraft_dst_showcase.cpp`, `storage_test.cpp`, `native_pr657_repro.cxx`, `check_cli.cmake`
 - `showcase/leveldb/`: `CMakeLists.txt`, `disk_env.hpp`, `recovery.cpp`, `crash_fuzz.cpp`, `check_cli.cmake`
+- `showcase/sqlite/`: `CMakeLists.txt`, `sqlite_vfs.hpp`, `sqlite_crash_fuzz.cpp`, `check_cli.cmake`
 - `tests/`: `test_core.cpp`, `test_tcp.cpp`, `test_disk.cpp`, `test_chaos_shrink.cpp`, `test_pause_campaign.cpp`, `test_rpc_profiles.cpp`, `test_async_lin.cpp`, `test_boundaries.cpp`, `check_cli.cmake`
 - `examples/`: `demo_args.hpp`, `raft_election_demo.cpp`, `replicated_kv_demo.cpp`, `io_adapter_demo.cpp`, `linearizability_kv_demo.cpp`
 - `tools/`: `trace_viewer.html`, `render_trace.py`, `trace_diff.py`
@@ -158,6 +161,10 @@ See [`docs/CASE_STUDY_LEVELDB.md`](CASE_STUDY_LEVELDB.md) and the [build command
   - `showcase/nuraft/nuraft_dst_showcase.cpp`: Added `--mode snapshot-chaos`, `--snapshot-distance`, `--disk-io-error-rate`, and `--disk-enospc-rate`, registered `NuRaftFatalExit` and `RaftSnapshotSafety`, and verified `snapshot-chaos` Seed 2 hits `NuRaftFatalExit: node n2 invoked system_exit(-8): N8: Peer's lastLogIndex is too large.` (`3065.80 ms`, fingerprint `0x172ac283ea1e68d9`, `ddmin 13 -> 4` pure partition/heal events in 14 trials); persisted staging chunks in `snapshot_staging.bin` to eliminate mid-snapshot restart false positives (`seed=12` `N12`).
   - **Independent Native `eBay/NuRaft` Verification (Zero DetLoom)**: Traced the `N8` crash to [eBay/NuRaft PR #657](https://github.com/eBay/NuRaft/pull/657) (`18aa1fb2`, `handle_append_entries.cxx:1360-1362`) and uncovered a companion `N16_snapshot_for_peer_not_found` crash at `handle_snapshot_sync.cxx:118-131`. Both reproduced deterministically on unmodified `eBay/NuRaft @ 063bb93e` using NuRaft's native `FakeNetwork` + `inmem_log_store` + `TestSm` + `TestMgr`.
   - `showcase/nuraft/storage_test.cpp` & `showcase/nuraft/check_cli.cmake`: Added unit tests for snapshots, `ENOSPC`, and `system_exit()` trapping, plus `snapshot-chaos` Seed 2 (`N8` + `13 -> 4` `ddmin`) CLI regression assertions.
+- **2026-12-25 Reusable `framed_storage.hpp`, NuRaft Membership Chaos & SQLite 3.49.1 VFS Showcase**:
+  - Filed upstream issue [`eBay/NuRaft#695`](https://github.com/eBay/NuRaft/issues/695) with zero-DetLoom `FakeNetwork` reproducer (`showcase/nuraft/native_pr657_repro.cxx`) and 2-file candidate patch.
+  - Extracted `include/detloom/framed_storage.hpp`, added `--mode membership-chaos` (`add_srv`/`remove_srv`, 180/180 seeds pass), and verified 10/10 CI jobs green on `6068995`.
+  - Added third unmodified real-world showcase `showcase/sqlite/` (`SQLite 3.49.1` official amalgamation, SHA-256 `6cebd1d8...`, `DetLoomSqliteVfs` over `VirtualDisk`, `DELETE` + `WAL` modes, volatile `-shm` recovery, `sqlite3_randomness(0, 0)` deterministic PRNG reset, `PRAGMA synchronous = EXTRA`, `dead_process` post-crash teardown guard). Locally verified 11/11 CTest (`-DDETLOOM_WERROR=ON`) and 200/200 randomized seeds (5,200 txns, 3,201 crashes, 1,389 mid-commit cuts, 1,320 torn writes), plus `missing-sync` `ddmin` shrink in both `DELETE` (25 -> 2 ops) and `WAL` (25 -> 1 op) modes; wired 3-way `sqlite-showcase` matrix into `.github/workflows/ci.yml` and authored `docs/CASE_STUDY_SQLITE.md`.
 - **2026-12-25 Upstream Report (`eBay/NuRaft#695`), Reusable `framed_storage.hpp` & Dynamic Membership Chaos (`--mode membership-chaos`)**:
   - Verified candidate 2-file fix for `N8` and `N16` locally on scratch NuRaft copy (both survive and resume `offset 0 -> 1 -> 2` snapshot sync); submitted **[`eBay/NuRaft#695`](https://github.com/eBay/NuRaft/issues/695)** and added zero-DetLoom reproducer `showcase/nuraft/native_pr657_repro.cxx`.
   - Extracted reusable header-only `include/detloom/framed_storage.hpp` (`fnv1a_64`, `frame_payload`/`unframe_payload`, `write_framed_file`/`read_framed_file`, `FaultClassification`) and refactored `showcase/nuraft/nuraft_detloom_adapter.hpp` onto it; fixed `VirtualDiskLogStore::flush()` to surface prior `ENOSPC` persistence failures.

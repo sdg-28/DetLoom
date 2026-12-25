@@ -12,6 +12,7 @@ option(DETLOOM_BUILD_TESTS "Build DetLoom unit tests" ON)
 option(DETLOOM_BUILD_EXAMPLES "Build DetLoom example demos" ON)
 option(DETLOOM_BUILD_LEVELDB_SHOWCASE "Build the Google LevelDB crash recovery showcase" OFF)
 option(DETLOOM_BUILD_NURAFT_SHOWCASE "Build real-world eBay/NuRaft DST bug-reproduction showcase (fetches upstream eBay/NuRaft)" OFF)
+option(DETLOOM_BUILD_SQLITE_SHOWCASE "Build the unmodified SQLite 3 VFS crash-consistency showcase" OFF)
 option(DETLOOM_WERROR "Treat compiler warnings as errors" OFF)
 option(DETLOOM_SANITIZERS "Enable AddressSanitizer and UndefinedBehaviorSanitizer (GCC/Clang)" OFF)
 
@@ -114,6 +115,10 @@ endif()
 
 if(DETLOOM_BUILD_NURAFT_SHOWCASE)
     add_subdirectory(showcase/nuraft)
+endif()
+
+if(DETLOOM_BUILD_SQLITE_SHOWCASE)
+    add_subdirectory(showcase/sqlite)
 endif()
 
 install(TARGETS detloom

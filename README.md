@@ -91,6 +91,26 @@ For an offline build, add `-DDETLOOM_LEVELDB_SOURCE_DIR=/absolute/path/to/leveld
 
 **Scope.** Foreground DB operations run serially while `Env::Schedule()` callbacks run on a dedicated FIFO worker thread with serialized `VirtualDisk` I/O and worker draining between workload steps and compaction snapshots. OS thread scheduling and lock contention are outside this harness, and `DiskEnv` models a single directory without simulating physical power loss inside a POSIX rename. See [`docs/CASE_STUDY_LEVELDB.md`](docs/CASE_STUDY_LEVELDB.md) for the full architecture, modeling boundaries, and `VirtualDisk` POSIX rename findings.
 
+---
+
+## SQLite 3 VFS Crash Consistency (`DELETE` & `WAL` Modes)
+
+The optional [SQLite 3 showcase](showcase/sqlite/) runs the unmodified [SQLite 3.49.1 amalgamation](https://www.sqlite.org/2025/sqlite-amalgamation-3490100.zip) (SHA-256 verified verbatim by CMake `FetchContent`) over `detloom::VirtualDisk` via a ~395 LOC single-threaded `sqlite3_vfs` (`sqlite_vfs.hpp`). Enable and test with:
+
+```bash
+cmake -S . -B build-sqlite -DCMAKE_BUILD_TYPE=Release -DDETLOOM_BUILD_SQLITE_SHOWCASE=ON
+cmake --build build-sqlite --config Release --target sqlite_crash_fuzz --parallel
+ctest --test-dir build-sqlite -C Release -R '^detloom_sqlite_' --output-on-failure
+```
+
+For an offline build, add `-DDETLOOM_SQLITE_SOURCE_DIR=/absolute/path/to/sqlite-amalgamation-3490100`.
+
+- **Single-threaded bit-exact replay (`[REPLAY MATCH]`)**: Exercises page-level `pwrite_sync`/`pread_sync`/`ftruncate_sync`/`fsync_sync`/`remove_file_sync`, volatile WAL `-shm` index reconstruction on power loss, `VACUUM`, `PRAGMA wal_checkpoint(TRUNCATE)`, and mid-`COMMIT` `op_seq` crash cuts across both `DELETE` rollback journal and `WAL` modes (`PRAGMA integrity_check == "ok"` + exact ACID oracle).
+- **200-seed randomized campaign** (`--mode fuzz --journal both --seeds 200 --ops 45`): **200/200 passed** (100 `DELETE` + 100 `WAL`), covering 5,200 committed transactions, 3,201 simulated crashes, 1,389 mid-`COMMIT` cuts, and 1,320 torn writes in ~3 seconds — zero false positives and no upstream SQLite defects observed under `PRAGMA synchronous = EXTRA`.
+- **Injected fault negative controls**: `--mode missing-sync` detects `database disk image is malformed (rc=11)` in `DELETE` mode (`ddmin` shrinks 25 -> 2 ops, 6 trials) and lost schema in `WAL` mode (`ddmin` shrinks 25 -> 1 op, 6 trials), exporting JSONL traces compatible with `tools/render_trace.py`.
+
+See [`docs/CASE_STUDY_SQLITE.md`](docs/CASE_STUDY_SQLITE.md) for full details, including how `VirtualDisk` automatically caught SQLite's documented `PRAGMA synchronous = FULL` vs `EXTRA` directory-unlink durability boundary (`sqlite3.c:59430`).
+
 ## Adopt in Existing C++ Projects (No Coroutine Rewrite Required)
 
 Existing C++ systems (`NuRaft`, `LevelDB`, `RocksDB`, `SQLite` VFS) typically expose callback or synchronous virtual interfaces rather than C++20 coroutines. DetLoom supports bridging them directly:
@@ -132,6 +152,7 @@ cmake --install build --prefix build/install
 CMake options:
 - `-DDETLOOM_BUILD_NURAFT_SHOWCASE=ON` — fetches unmodified `eBay/NuRaft` at pinned commit `063bb93e5d56200e75209c7651de39e44bfc2694` (`GIT_SHALLOW FALSE`) and builds `nuraft_dst_showcase` (off by default to keep core offline/zero-dep). Optional offline override: `-DDETLOOM_NURAFT_SOURCE_DIR=/path/to/NuRaft`.
 - `-DDETLOOM_BUILD_LEVELDB_SHOWCASE=ON` — fetches unmodified `google/leveldb` 1.23 at pinned commit `99b3c03b3284f5886f9ef9a4ef703d57373e61be` (`GIT_SHALLOW FALSE`) and builds `leveldb_recovery` and `leveldb_crash_fuzz`. Optional offline override: `-DDETLOOM_LEVELDB_SOURCE_DIR=/path/to/leveldb`.
+- `-DDETLOOM_BUILD_SQLITE_SHOWCASE=ON` — fetches the official unmodified `SQLite 3.49.1` amalgamation (SHA-256 verified) and builds `sqlite_crash_fuzz`. Optional offline override: `-DDETLOOM_SQLITE_SOURCE_DIR=/path/to/sqlite-amalgamation-3490100`.
 - `-DDETLOOM_WERROR=ON` — treat warnings as errors.
 - `-DDETLOOM_SANITIZERS=ON` — enable ASan + UBSan (GCC/Clang).
 - `-DDETLOOM_BUILD_TESTS=OFF` / `-DDETLOOM_BUILD_EXAMPLES=OFF`.
