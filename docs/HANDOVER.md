@@ -2,8 +2,8 @@
 
 - **Project**: DetLoom (Zero-Dependency C++20 Deterministic Simulation Testing Library)
 - **Local Path**: `D:\Workspace\SimLoom`
-- **Status**: **v1.1.0** — Three unmodified real-world C/C++ production systems (`eBay/NuRaft @ 063bb93e` + [`eBay/NuRaft#695`](https://github.com/eBay/NuRaft/issues/695), `google/leveldb 1.23 @ 99b3c03b`, `SQLite 3.49.1` with nested double-crash & `ENOSPC`) verified across Linux GCC Release, ASan+UBSan, Clang, and Windows MSVC `/W4 /WX`
-- **Last Updated**: 2026-12-25
+- **Status**: **v1.1.0+** — Three unmodified real-world C/C++ production systems (`eBay/NuRaft @ 063bb93e` + [`eBay/NuRaft#695`](https://github.com/eBay/NuRaft/issues/695) 3-layer TCP closure + [`#553`](https://github.com/eBay/NuRaft/issues/553) split-brain `ddmin 12 -> 2`, `google/leveldb 1.23 @ 99b3c03b` + `snapshot-mvcc`, `SQLite 3.49.1` + 3-conn WAL MVCC + `pragma-chaos` + upstream `OP_Checkpoint`/`PRAGMA table_list` bug reproduced standalone on SQLite 3.49.1 & 3.55.0) verified across Linux GCC Release, ASan+UBSan, Clang, and Windows MSVC `/W4 /WX`
+- **Last Updated**: 2026-12-26
 
 ## Current working tree
 

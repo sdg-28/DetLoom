@@ -241,12 +241,14 @@ python3 tools/render_trace.py nuraft_seed10.jsonl -o nuraft_seed10.html
        EXIT_CODE=-1
        ```
 
-### 4.2 `RaftStateMachineSafety` Divergence in `--mode chaos` (Seed 10)
+### 4.2 `RaftStateMachineSafety` Divergence in `--mode chaos` (Seed 10) & `--mode transfer-chaos` (Seed 41, `eBay/NuRaft#553`)
 
-Inspecting `eBay/NuRaft @ 063bb93e5d56200e75209c7651de39e44bfc2694` highlights two candidate mechanisms consistent with the observed `log_idx=217` divergence (and matching the mechanisms confirmed in [ClickHouse#134150](https://github.com/ClickHouse/ClickHouse/issues/134150)):
-
-1. **`src/handle_append_entries.cxx` (`raft_server::get_expected_committed_log_idx`)**: Sorts `matched_indexes` across voting peers and passes `matched_indexes[quorum_idx]` to `commit()` without checking `log_store_->term_at(idx) == state_->get_term()` (Raft §5.4.2 / Figure 8).
-2. **`src/raft_server.cxx` (`raft_server::become_leader`)**: Resets `next_log_idx`, streaming state, and heartbeat timers for each peer, without resetting `peer::matched_idx_` to `0` across leadership transitions.
+1. **Leadership Transfer + Learner Reconfiguration (`--mode transfer-chaos --snapshot-distance 0 --seed 41 --seeds 1 --expect-bug`, default `max_append_size = 100`)**:
+   - Exercising `yield_leadership()`, `request_leadership()`, `set_priority()`, and Learner `add_srv()`/`remove_srv()` alongside DetLoom's `LinearizabilityChecker` caught a silent `RaftStateMachineSafety` split-brain commit on **Seed 41** (`log_idx=25`, `1167.91 ms`, fingerprint `0xd899bf2ed8476882`, `[REPLAY MATCH]`) and shrank the schedule via `ddmin` from **12 -> 2 fault events** (12 trials).
+   - Inspecting upstream `eBay/NuRaft @ 063bb93e` (`src/raft_server.cxx:1432-1464, 1525-1565`, `src/handle_custom_notification.cxx:210-247`, `src/handle_vote.cxx:259-275`) confirms this is open, unfixed **[`eBay/NuRaft#553`](https://github.com/eBay/NuRaft/issues/553)**: `yield_leadership()` and `request_leadership()` lack `!peer_srv_conf->is_learner()` / `!is_learner()` guards, allowing a non-voting Learner to become Leader. DetLoom demonstrates that this escalates beyond role confusion into a **Raft State Machine Safety split-brain commit** (1 Voter + 1 non-voting Learner commit `log_idx=29` while the remaining 2 Voters form a legal quorum, elect a competing Leader, and commit a conflicting command at the same index).
+2. **`--mode chaos` Seed 10 (`log_idx=217`, related to [ClickHouse#134150](https://github.com/ClickHouse/ClickHouse/issues/134150))**:
+   - **`src/handle_append_entries.cxx` (`raft_server::get_expected_committed_log_idx`)**: Sorts `matched_indexes` across voting peers and passes `matched_indexes[quorum_idx]` to `commit()` without checking `log_store_->term_at(idx) == state_->get_term()` (Raft §5.4.2 / Figure 8).
+   - **`src/raft_server.cxx` (`raft_server::become_leader`)**: Resets `next_log_idx`, streaming state, and heartbeat timers for each peer, without resetting `peer::matched_idx_` to `0` across leadership transitions.
 
 ---
 

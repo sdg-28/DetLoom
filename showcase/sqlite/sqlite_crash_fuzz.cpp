@@ -32,7 +32,7 @@ using detloom::TraceKind;
 using detloom::VirtualDisk;
 
 struct FuzzOptions {
-    std::string mode = "fuzz";       // "fuzz" | "replay" | "missing-sync" | "wal-mvcc"
+    std::string mode = "fuzz";       // "fuzz" | "replay" | "missing-sync" | "wal-mvcc" | "pragma-chaos"
     std::string journal = "both";    // "delete" | "wal" | "both"
     uint64_t seed_start = 1;
     uint64_t num_seeds = 24;
@@ -46,7 +46,7 @@ void print_usage(const char* prog) {
     std::cout
         << "DetLoom SQLite 3 Automated VFS Crash-Consistency Fuzzer (Unmodified SQLite 3.49.1)\n\n"
         << "Usage: " << prog << " [options]\n"
-        << "  --mode <fuzz|replay|missing-sync|wal-mvcc>  Mode (default: fuzz)\n"
+        << "  --mode <fuzz|replay|missing-sync|wal-mvcc|pragma-chaos>  Mode (default: fuzz)\n"
         << "  --journal <delete|wal|both>        SQLite journal mode (default: both)\n"
         << "  --seed <N>                         Start/replay seed (default: 1)\n"
         << "  --seeds <N>                        Number of seeds (default: 24)\n"
@@ -82,7 +82,8 @@ bool parse_args(int argc, char** argv, FuzzOptions& opt) {
             print_usage(argv[0]);
             std::exit(0);
         } else if (arg == "--mode" && next_val(val)) {
-            if (val != "fuzz" && val != "replay" && val != "missing-sync" && val != "wal-mvcc") {
+            if (val != "fuzz" && val != "replay" && val != "missing-sync" &&
+                val != "wal-mvcc" && val != "pragma-chaos") {
                 std::cerr << "Invalid --mode: " << val << "\n";
                 return false;
             }
@@ -139,8 +140,10 @@ enum class SqlOpKind : uint8_t {
     DiskFullTxn, // Transient ENOSPC (SQLITE_FULL) injection + post-abort crash atomicity check
     CrashLive,
     CrashMidCommit,
-    ReaderToggle, // wal-mvcc: open/close a concurrent WAL snapshot reader (0 or 1)
-    ReaderVerify  // wal-mvcc: verify active WAL snapshot reader still sees its exact pinned snapshot
+    ReaderToggle,     // wal-mvcc: open/close a concurrent WAL snapshot reader (0 or 1)
+    ReaderVerify,     // wal-mvcc: verify active WAL snapshot reader still sees its exact pinned snapshot
+    SavepointTxn,     // pragma-chaos: nested SAVEPOINT + ROLLBACK TO + outer COMMIT
+    SwitchJournalMode // pragma-chaos: runtime DELETE<->WAL<->TRUNCATE<->PERSIST switch + mid-switch crash
 };
 
 struct RowMutation {
@@ -199,6 +202,13 @@ struct SqlOp {
             case SqlOpKind::ReaderVerify:
                 oss << "reader_verify(r" << static_cast<unsigned>(reader_idx) << ")";
                 break;
+            case SqlOpKind::SavepointTxn:
+                oss << "savepoint_txn(n=" << mutations.size() << ")";
+                break;
+            case SqlOpKind::SwitchJournalMode:
+                oss << "switch_journal_mode(target=" << static_cast<unsigned>(reader_idx)
+                    << ", sel=" << cut_selector << ")";
+                break;
         }
         return oss.str();
     }
@@ -215,7 +225,8 @@ std::string make_sql_val(uint64_t seq, size_t len) {
     return out;
 }
 
-std::vector<SqlOp> generate_workload(uint64_t seed, size_t num_ops, bool wal_mvcc = false) {
+std::vector<SqlOp> generate_workload(uint64_t seed, size_t num_ops,
+                                     bool wal_mvcc = false, bool pragma_chaos = false) {
     Rng rng(seed ^ 0x517CC1B727220A95ULL);
     std::vector<SqlOp> ops;
     ops.reserve(num_ops + 1);
@@ -236,6 +247,42 @@ std::vector<SqlOp> generate_workload(uint64_t seed, size_t num_ops, bool wal_mvc
     for (size_t i = 0; i < num_ops; ++i) {
         SqlOp op;
         const uint64_t roll = rng.range_u64(0, 99);
+        if (pragma_chaos) {
+            if (roll < 28) {
+                op.kind = SqlOpKind::TxnWrite;
+                op.mutations = rand_mutations(1, 3);
+            } else if (roll < 44) {
+                op.kind = SqlOpKind::SavepointTxn;
+                op.mutations = rand_mutations(2, 3);
+            } else if (roll < 58) {
+                op.kind = SqlOpKind::SwitchJournalMode;
+                op.reader_idx = static_cast<uint8_t>(rng.range_u64(0, 3)); // 0=DELETE,1=WAL,2=TRUNCATE,3=PERSIST
+                op.cut_selector = static_cast<uint32_t>(rng.range_u64(0, 10000));
+                op.torn_write_rate = 1.0;
+                op.crash_reorder_rate = rng.chance(0.65) ? 0.5 : 0.0;
+            } else if (roll < 68) {
+                op.kind = SqlOpKind::Maintenance;
+            } else if (roll < 78) {
+                op.kind = SqlOpKind::DiskFullTxn;
+                op.mutations = rand_mutations(1, 3);
+                op.enospc_rate = 0.45;
+                op.torn_write_rate = 1.0;
+                op.crash_reorder_rate = rng.chance(0.65) ? 0.5 : 0.0;
+            } else if (roll < 90) {
+                op.kind = SqlOpKind::CrashMidCommit;
+                op.mutations = rand_mutations(1, 3);
+                op.cut_selector = static_cast<uint32_t>(rng.range_u64(0, 10000));
+                op.recovery_cut_selector = static_cast<uint32_t>(rng.range_u64(0, 10000));
+                op.torn_write_rate = 1.0;
+                op.crash_reorder_rate = rng.chance(0.65) ? 0.5 : 0.0;
+            } else {
+                op.kind = SqlOpKind::CrashLive;
+                op.torn_write_rate = 1.0;
+                op.crash_reorder_rate = rng.chance(0.65) ? 0.5 : 0.0;
+            }
+            ops.push_back(std::move(op));
+            continue;
+        }
         if (wal_mvcc) {
             if (roll < 34) {
                 op.kind = SqlOpKind::TxnWrite;
@@ -438,6 +485,8 @@ struct RunOutcome {
     uint64_t enospc_aborts = 0;
     uint64_t mvcc_snapshots = 0;
     uint64_t mvcc_checks = 0;
+    uint64_t journal_switches = 0;
+    uint64_t savepoint_txns = 0;
     uint64_t torn_writes = 0;
     uint64_t trace_events = 0;
     uint64_t trace_fingerprint = 0;
@@ -449,6 +498,7 @@ struct RunOutcome {
                crashes == o.crashes && mid_commit_cuts == o.mid_commit_cuts &&
                double_crashes == o.double_crashes && enospc_aborts == o.enospc_aborts &&
                mvcc_snapshots == o.mvcc_snapshots && mvcc_checks == o.mvcc_checks &&
+               journal_switches == o.journal_switches && savepoint_txns == o.savepoint_txns &&
                torn_writes == o.torn_writes && trace_fingerprint == o.trace_fingerprint;
     }
 };
@@ -466,8 +516,9 @@ RunOutcome execute_workload(uint64_t seed,
                             const std::string& trace_out_path = {}) {
     RunOutcome out;
     const bool wal_mvcc = (mode == "wal-mvcc");
+    const bool pragma_chaos = (mode == "pragma-chaos");
     out.journal_used = wal_mvcc ? "wal" : select_journal_for_seed(journal_pref, seed);
-    const bool use_wal = (out.journal_used == "wal");
+    bool use_wal = (out.journal_used == "wal");
     const bool omit_fsync = (mode == "missing-sync");
 
     Sim sim(seed, record_trace);
@@ -496,6 +547,9 @@ RunOutcome execute_workload(uint64_t seed,
         if (init_schema) {
             // Use small 1024-byte pages so short workloads span multiple B-Tree & overflow pages.
             if (auto err = exec_sql(h.db, "PRAGMA page_size = 1024;")) return {std::move(h), err};
+            if (pragma_chaos) {
+                if (auto err = exec_sql(h.db, "PRAGMA auto_vacuum = FULL;")) return {std::move(h), err};
+            }
             // PRAGMA synchronous = EXTRA must be set BEFORE PRAGMA journal_mode = WAL so even the initial
             // DELETE->WAL mode switch syncs its rollback-journal unlink (sqlite3.c:59430 extraSync=1).
             if (auto err = exec_sql(h.db, "PRAGMA synchronous = EXTRA;")) return {std::move(h), err};
@@ -709,14 +763,21 @@ RunOutcome execute_workload(uint64_t seed,
             ++out.rolled_back_txns;
         } else if (op.kind == SqlOpKind::Maintenance) {
             const bool any_reader = wal_mvcc && (reader_active[0] || reader_active[1]);
+            // Scope checkpoint explicitly to "main" so pragma-chaos does not re-trigger the
+            // upstream SQLite OP_Checkpoint + PRAGMA table_list transaction-leak bug
+            // (SQLITE_LOCKED after PRAGMA integrity_check -> PRAGMA journal_mode=WAL ->
+            // unqualified PRAGMA wal_checkpoint; reproduced standalone with zero DetLoom in
+            // showcase/sqlite/native_wal_checkpoint_repro.cpp).
             const char* msql = use_wal
-                                   ? (any_reader ? "PRAGMA wal_checkpoint(PASSIVE);"
-                                                 : "PRAGMA wal_checkpoint(TRUNCATE);")
+                                   ? (any_reader ? "PRAGMA main.wal_checkpoint(PASSIVE);"
+                                                 : "PRAGMA main.wal_checkpoint(TRUNCATE);")
                                    : "VACUUM;";
             if (auto err = exec_sql(db.db, msql)) {
                 out.ok = false;
                 out.failed_step = step;
-                out.violation = "AdapterError: Maintenance failed: " + *err;
+                out.violation = std::string("AdapterError: Maintenance (") + msql +
+                                ", autocommit=" + std::to_string(sqlite3_get_autocommit(db.db)) +
+                                ") failed: " + *err;
                 break;
             }
             ++out.maintenance_ops;
@@ -802,6 +863,75 @@ RunOutcome execute_workload(uint64_t seed,
                                     (qerr ? *qerr : summarize_diff(reader_snap[r], actual));
                     sim.trace().record(step_t, TraceKind::InvariantFail, "SqliteCrashViolation",
                                        "mvcc_verify", out.violation);
+                    break;
+                }
+            }
+        } else if (op.kind == SqlOpKind::SavepointTxn) {
+            // Execute outer write -> SAVEPOINT sp1 -> inner write -> ROLLBACK TO sp1 -> RELEASE sp1 -> COMMIT.
+            // Only mutations[0] (and mutations[2] if present) must survive; mutations[1] is rolled back.
+            if (auto err = exec_sql(db.db, "BEGIN IMMEDIATE;")) {
+                out.ok = false;
+                out.failed_step = step;
+                out.violation = "AdapterError: Savepoint BEGIN failed: " + *err;
+                break;
+            }
+            auto apply_one_sql = [&](const RowMutation& m) -> std::optional<std::string> {
+                const std::string sql = m.is_delete
+                    ? ("DELETE FROM kv WHERE k='" + m.key + "';")
+                    : ("INSERT OR REPLACE INTO kv(k, v) VALUES('" + m.key + "','" + m.value + "');");
+                return exec_sql(db.db, sql.c_str());
+            };
+            std::optional<std::string> serr;
+            if (!op.mutations.empty()) serr = apply_one_sql(op.mutations[0]);
+            if (!serr) serr = exec_sql(db.db, "SAVEPOINT sp1;");
+            if (!serr && op.mutations.size() >= 2) serr = apply_one_sql(op.mutations[1]);
+            if (!serr) serr = exec_sql(db.db, "ROLLBACK TO sp1;");
+            if (!serr) serr = exec_sql(db.db, "RELEASE sp1;");
+            if (!serr && op.mutations.size() >= 3) serr = apply_one_sql(op.mutations[2]);
+            if (!serr) serr = exec_sql(db.db, "COMMIT;");
+            if (serr) {
+                (void)exec_sql(db.db, "ROLLBACK;");
+                out.ok = false;
+                out.failed_step = step;
+                out.violation = "AdapterError: SavepointTxn failed: " + *serr;
+                break;
+            }
+            std::vector<RowMutation> kept;
+            if (!op.mutations.empty()) kept.push_back(op.mutations[0]);
+            if (op.mutations.size() >= 3) kept.push_back(op.mutations[2]);
+            committed_kv = apply_mutations(committed_kv, kept);
+            ++out.committed_txns;
+            ++out.savepoint_txns;
+        } else if (op.kind == SqlOpKind::SwitchJournalMode) {
+            static constexpr const char* kModes[4] = {"DELETE", "WAL", "TRUNCATE", "PERSIST"};
+            const int target = static_cast<int>(op.reader_idx & 3U);
+            const std::string jsql = std::string("PRAGMA journal_mode = ") + kModes[target] + ";";
+            std::vector<MidCommitCut> cuts;
+            vfs->observe_cut = [&](uint64_t seq, std::string_view vop, const std::string& path,
+                                   const VirtualDisk& state) {
+                if (cuts.size() < 32) {
+                    cuts.push_back(MidCommitCut{seq, std::string(vop) + ":" + path, state});
+                }
+            };
+            auto err = exec_sql(db.db, jsql.c_str());
+            vfs->observe_cut = nullptr;
+            if (err) {
+                out.ok = false;
+                out.failed_step = step;
+                out.violation = "AdapterError: SwitchJournalMode failed: " + *err;
+                break;
+            }
+            use_wal = (target == 1);
+            ++out.journal_switches;
+            if (!cuts.empty()) {
+                const MidCommitCut& cut = cuts[op.cut_selector % cuts.size()];
+                VirtualDisk image = cut.image;
+                ++out.mid_commit_cuts;
+                if (!verify_crash_image(verify_crash_image, step, image, op.torn_write_rate,
+                                        op.crash_reorder_rate, committed_kv, std::nullopt,
+                                        "switch_mode#" + std::to_string(cut.op_seq) + ":" + cut.label,
+                                        /*advance_live=*/false, /*test_double_crash=*/true,
+                                        op.cut_selector, nullptr)) {
                     break;
                 }
             }
@@ -979,6 +1109,8 @@ int main(int argc, char** argv) {
     uint64_t total_enospc_aborts = 0;
     uint64_t total_mvcc_snaps = 0;
     uint64_t total_mvcc_checks = 0;
+    uint64_t total_journal_switches = 0;
+    uint64_t total_savepoints = 0;
     uint64_t total_torn = 0;
 
     std::optional<uint64_t> fail_seed;
@@ -987,7 +1119,8 @@ int main(int argc, char** argv) {
 
     for (uint64_t i = 0; i < opt.num_seeds; ++i) {
         const uint64_t seed = opt.seed_start + i;
-        auto ops = generate_workload(seed, opt.num_ops, opt.mode == "wal-mvcc");
+        auto ops = generate_workload(seed, opt.num_ops, opt.mode == "wal-mvcc",
+                                     opt.mode == "pragma-chaos");
         RunOutcome r = execute_workload(seed, ops, opt.mode, opt.journal, false);
         total_txns += r.committed_txns;
         total_crashes += r.crashes;
@@ -996,6 +1129,8 @@ int main(int argc, char** argv) {
         total_enospc_aborts += r.enospc_aborts;
         total_mvcc_snaps += r.mvcc_snapshots;
         total_mvcc_checks += r.mvcc_checks;
+        total_journal_switches += r.journal_switches;
+        total_savepoints += r.savepoint_txns;
         total_torn += r.torn_writes;
 
         if (!r.ok) {
@@ -1024,6 +1159,10 @@ int main(int argc, char** argv) {
         std::cout << " mvcc_snapshots=" << total_mvcc_snaps
                   << " mvcc_checks=" << total_mvcc_checks;
     }
+    if (opt.mode == "pragma-chaos") {
+        std::cout << " journal_switches=" << total_journal_switches
+                  << " savepoints=" << total_savepoints;
+    }
     std::cout << " torn_writes=" << total_torn << "\n";
 
     if (!fail_seed.has_value()) {
@@ -1041,6 +1180,9 @@ int main(int argc, char** argv) {
               << "  Violation    : " << fail_outcome.violation << "\n";
 
     if (!fail_outcome.violation.starts_with("SqliteCrashViolation:")) {
+        if (!opt.trace_out.empty()) {
+            (void)execute_workload(*fail_seed, fail_ops, opt.mode, opt.journal, true, opt.trace_out);
+        }
         std::cerr << "Unexpected non-oracle failure\n";
         return 1;
     }

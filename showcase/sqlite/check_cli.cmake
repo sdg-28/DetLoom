@@ -65,3 +65,9 @@ check_cli(0 "No SQLite crash-consistency violations found" --mode wal-mvcc --see
 if(NOT output MATCHES "mvcc_snapshots=[1-9]" OR NOT output MATCHES "mvcc_checks=[1-9]")
     message(FATAL_ERROR "Expected non-zero WAL MVCC snapshot isolation coverage:\n${output}")
 endif()
+
+# Verify auto_vacuum=FULL + nested SAVEPOINT + runtime DELETE/WAL/TRUNCATE/PERSIST journal switching.
+check_cli(0 "No SQLite crash-consistency violations found" --mode pragma-chaos --seeds 24 --ops 40)
+if(NOT output MATCHES "journal_switches=[1-9]" OR NOT output MATCHES "savepoints=[1-9]")
+    message(FATAL_ERROR "Expected non-zero pragma-chaos coverage:\n${output}")
+endif()

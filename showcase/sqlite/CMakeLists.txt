@@ -44,6 +44,13 @@ target_link_libraries(sqlite_crash_fuzz PRIVATE detloom::detloom sqlite3_core)
 target_include_directories(sqlite_crash_fuzz SYSTEM PRIVATE "${SQLITE_SRC_DIR}")
 detloom_set_warnings(sqlite_crash_fuzz)
 
+# Standalone zero-DetLoom, zero-custom-VFS reproduction of the upstream SQLite
+# OP_Checkpoint + PRAGMA table_list transaction-leak bug (linked ONLY to sqlite3_core).
+add_executable(sqlite_native_wal_checkpoint_repro native_wal_checkpoint_repro.cpp)
+target_link_libraries(sqlite_native_wal_checkpoint_repro PRIVATE sqlite3_core)
+target_include_directories(sqlite_native_wal_checkpoint_repro SYSTEM PRIVATE "${SQLITE_SRC_DIR}")
+detloom_set_warnings(sqlite_native_wal_checkpoint_repro)
+
 if(DETLOOM_BUILD_TESTS)
     add_test(NAME detloom_sqlite_cli COMMAND ${CMAKE_COMMAND}
         -DDEMO=$<TARGET_FILE:sqlite_crash_fuzz>
@@ -53,4 +60,8 @@ if(DETLOOM_BUILD_TESTS)
     add_test(NAME detloom_sqlite_fuzz
         COMMAND sqlite_crash_fuzz --mode fuzz --journal both --seeds 24 --ops 32)
     set_tests_properties(detloom_sqlite_fuzz PROPERTIES TIMEOUT 90)
+
+    add_test(NAME detloom_sqlite_native_wal_checkpoint_repro
+        COMMAND sqlite_native_wal_checkpoint_repro)
+    set_tests_properties(detloom_sqlite_native_wal_checkpoint_repro PROPERTIES TIMEOUT 30)
 endif()

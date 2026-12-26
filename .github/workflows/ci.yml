@@ -214,7 +214,7 @@ jobs:
           MSYS_NO_PATHCONV: 1
         run: |
           cmake -S . -B build-sqlite -DCMAKE_BUILD_TYPE=${{ matrix.build_type }} -DDETLOOM_WERROR=ON -DDETLOOM_SANITIZERS=${{ matrix.sanitizers }} -DDETLOOM_BUILD_SQLITE_SHOWCASE=ON
-          cmake --build build-sqlite --config ${{ matrix.build_type }} --target sqlite_crash_fuzz --parallel
+          cmake --build build-sqlite --config ${{ matrix.build_type }} --target sqlite_crash_fuzz sqlite_native_wal_checkpoint_repro --parallel
 
       - name: Verify SQLite DELETE/WAL crash fuzzing, bit-exact replay, and ddmin
         shell: bash

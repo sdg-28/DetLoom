@@ -72,6 +72,18 @@ if(NOT output MATCHES "REPLAY MATCH" OR NOT output MATCHES "Reduced faults:")
     message(FATAL_ERROR "Expected REPLAY MATCH and ddmin shrink for stale-read:\n${output}")
 endif()
 
+# 3) Leadership transfer + learner reconfig (eBay/NuRaft#553) escalates to RaftStateMachineSafety split-brain.
+if(PIN_LIBSTDCXX_FP)
+    check_cli(0 "Reduced faults: 12 -> 2 events" --mode transfer-chaos --snapshot-distance 0
+        --seed 41 --seeds 1 --expect-bug)
+    if(NOT output MATCHES "RaftStateMachineSafety:")
+        message(FATAL_ERROR "Expected RaftStateMachineSafety in transfer-chaos seed 41:\n${output}")
+    endif()
+else()
+    check_cli(0 "REPLAY MATCH" --mode transfer-chaos --snapshot-distance 0
+        --seeds 80 --threads 2 --no-shrink --expect-bug)
+endif()
+
 set(trace "${CMAKE_CURRENT_BINARY_DIR}/short-replay.jsonl")
 file(REMOVE "${trace}")
 check_cli(0 "REPLAY MATCH" --mode replay --duration-ms 500 --trace-out "${trace}")

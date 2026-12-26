@@ -11,10 +11,11 @@ Together with [`eBay/NuRaft`](CASE_STUDY_NURAFT.md) (distributed Raft consensus)
 | Layer | Status |
 | --- | --- |
 | Unmodified upstream SQLite 3.49.1 amalgamation (`SHA256=6cebd1d8...`) built with zero patches | Verified (`FetchContent` URL hash + `SQLITE_THREADSAFE=0`) |
-| 200-seed single-conn + 100-seed 3-conn WAL MVCC crash campaigns across `DELETE` and `WAL` | Verified (200/200 single-conn: 4,891 txns, 4,118 crashes, 230 double crashes, 881 `ENOSPC` aborts; 100/100 3-conn WAL MVCC: 689 snapshots, 1,545 isolation checks, 705 crashes under active read-marks) |
+| 200-seed single-conn + 100-seed 3-conn WAL MVCC + 100-seed `pragma-chaos` crash campaigns across `DELETE`/`WAL`/`TRUNCATE`/`PERSIST` | Verified (200/200 single-conn: 4,891 txns, 4,118 crashes, 230 double crashes, 881 `ENOSPC` aborts; 100/100 3-conn WAL MVCC: 689 snapshots, 1,545 isolation checks, 705 crashes; 100/100 `pragma-chaos`: 2,545 txns, 1,966 crashes, 179 double crashes, 601 runtime journal-mode switches, 704 nested `SAVEPOINT` txns) |
 | Single-threaded bit-exact replay (`TraceHash` + counters + verdict) in both `DELETE` and `WAL` modes | Verified (`[REPLAY MATCH]` in CI across Ubuntu GCC Release, ASan+UBSan, Windows MSVC `/W4 /WX`) |
 | Injected `missing-sync` negative controls detected, shrunk with `detloom::ddmin_shrink`, and exported to JSONL | Verified (`DELETE`: `database disk image is malformed`, 25 -> 2 ops; `WAL`: `no such table: kv`, 25 -> 1 op) |
-| Upstream SQLite 3.49.1 durability bug discovered | **None claimed** — unmodified SQLite 3.49.1 passed all 200 seeds under `PRAGMA synchronous = EXTRA` with zero violations |
+| Upstream SQLite durability/data-corruption bug discovered | **None observed** — unmodified SQLite 3.49.1 passed all 400 crash-consistency seeds under `PRAGMA synchronous = EXTRA` with zero ACID or `integrity_check` violations |
+| Upstream SQLite `OP_Checkpoint` + `PRAGMA table_list` transaction-leak bug discovered (`SQLITE_LOCKED` & single-DB self-block `busy=1`) | **Verified on unmodified SQLite 3.49.1 AND latest SQLite 3.55.0 (`2026-12-07 c63252be`)** with zero DetLoom, zero custom VFS, on real OS filesystem (including `-DSQLITE_DEBUG`) in [`native_wal_checkpoint_repro.cpp`](../showcase/sqlite/native_wal_checkpoint_repro.cpp) |
 
 ---
 
@@ -56,6 +57,28 @@ rc = sqlite3OsDelete(pPager->pVfs, pPager->zJournal, pPager->extraSync);
 - Similarly, switching a brand-new database into `WAL` mode executes an initial `DELETE`-mode transaction on the header page; if `PRAGMA synchronous = EXTRA` is set *after* `PRAGMA journal_mode = WAL`, that initial mode-switch journal unlink can still roll back on an immediate Step 0 power loss (`ddmin` shrank the 33-op workload down to 1 single `crash_live` op in 6 trials!).
 - Setting `PRAGMA synchronous = EXTRA` **before** `PRAGMA journal_mode = WAL` (and `DELETE`) guarantees strict post-`COMMIT` durability in both modes.
 
+### 3.2 `UNIXFILE_DIRSYNC` Hardening & Upstream SQLite `OP_Checkpoint` + `PRAGMA table_list` Bug (3.49.1 & 3.55.0)
+
+Extending the harness with `--mode pragma-chaos` (`PRAGMA auto_vacuum = FULL`, nested `SAVEPOINT`/`ROLLBACK TO`/`RELEASE`, and runtime `DELETE`/`WAL`/`TRUNCATE`/`PERSIST` journal-mode switching with mid-switch crashes and `ENOSPC`) surfaced two concrete findings:
+
+1. **VFS Model Gap Fixed (`UNIXFILE_DIRSYNC`)**: Seed 1 initially resurrected a stale `-wal` after a `WAL -> PERSIST` switch followed by an `ENOSPC` crash because `DetLoomSqliteVfs` only flushed unlinks when `xDelete(..., syncDir=1)`. Unmodified SQLite (`os_unix.c:42372`) relies on `UNIXFILE_DIRSYNC` — the first `xSync()` on any newly created journal/WAL flushes parent-directory unlinks. Adding `pending_dir_unlinks_` + `dir_sync_needed` + `sync_directory()` to `showcase/sqlite/sqlite_vfs.hpp` fixed this cleanly.
+2. **Real Upstream SQLite Bug Caught on Seed 5 (Verified on Unmodified 3.49.1 & Latest 3.55.0 `2026-12-07 c63252be`, Zero DetLoom)**:
+   - On Seed 5, `PRAGMA wal_checkpoint(TRUNCATE);` failed with **`SQLITE_LOCKED (rc=6: "database table is locked")`** on a single connection with `sqlite3_get_autocommit(db) == 1` and zero open transactions.
+   - Extracting the minimal sequence into a standalone zero-DetLoom, zero-custom-VFS reproducer ([`showcase/sqlite/native_wal_checkpoint_repro.cpp`](../showcase/sqlite/native_wal_checkpoint_repro.cpp)) reproduces the bug identically on the real OS filesystem against both **SQLite 3.49.1** and **latest SQLite 3.55.0 (`2026-12-07 c63252be05c68d55`)**, including under `-DSQLITE_DEBUG`:
+     ```sql
+     -- 3-line minimal repro on a fresh 0-byte database (fails for PASSIVE/FULL/RESTART/TRUNCATE/NOOP):
+     ATTACH ':memory:' AS a;          -- or PRAGMA integrity_check; or CREATE TEMP TABLE t(x);
+     PRAGMA journal_mode = WAL;
+     PRAGMA wal_checkpoint(PASSIVE);  -- FAILS: SQLITE_LOCKED (rc=6, "database table is locked")!
+     ```
+   - **Exact root cause in unmodified `sqlite3.c` (3.55.0 line numbers)**:
+     1. `OP_Checkpoint` sets `p->readOnly = 0`, so `db->nVdbeWrite == 1` while `PRAGMA wal_checkpoint(...)` executes.
+     2. When `main` has just entered WAL mode (`pPager->journalMode == WAL && pPager->pWal == 0`), `sqlite3PagerCheckpoint()` (`sqlite3.c:67920`, added for forum post `fd0f19d229156939`) calls recursive `sqlite3_exec(db, "PRAGMA table_list", 0, 0, 0)` to initialize `pWal`.
+     3. `PRAGMA table_list` (`p->readOnly == 1`) opens `TRANS_READ` transactions on every open B-tree (`main`, `temp` if instantiated, and all `ATTACH`ed DBs). When it halts in `sqlite3VdbeHalt()` (`sqlite3.c:92441`), the commit guard `db->nVdbeWrite == (p->readOnly == 0)` evaluates to `1 == 0` (**false**), so `vdbeCommit()` is **skipped** and `TRANS_READ` leaks across all open databases!
+     4. **Manifestation A (`SQLITE_LOCKED`)**: `sqlite3Checkpoint()` (`sqlite3.c:195305`) loops to `aDb[1..]` (`temp` or `ATTACH`ed), where `sqlite3BtreeCheckpoint()` (`sqlite3.c:85578`) hits `pBt->inTransaction != TRANS_NONE` and returns `SQLITE_LOCKED (rc=6)` across every checkpoint mode (`PASSIVE`, `FULL`, `RESTART`, `TRUNCATE`, `NOOP`).
+     5. **Manifestation B (Single-DB Self-Block `busy=1`)**: Even with a single database (no `temp`, no `ATTACH`, no active transactions on any connection), when another idle connection commits a WAL frame before `c1` runs `PRAGMA main.wal_checkpoint(TRUNCATE);`, `c1` holds its own leaked WAL read-mark during `sqlite3WalCheckpoint()` and **blocks itself (`busy=1, log=1, checkpointed=1`, failing to truncate the WAL)** while a 2nd call succeeds (`busy=0, log=0, checkpointed=0`).
+     6. **Control**: Calling the C API `sqlite3_wal_checkpoint_v2(db, NULL, SQLITE_CHECKPOINT_TRUNCATE, ...)` on the exact same state succeeds (`rc=0, log=0, ckpt=0`) because `db->nVdbeWrite == 0` when `PRAGMA table_list` halts.
+
 ---
 
 ## 4. Workload, Oracle, and Verified Results
@@ -75,6 +98,8 @@ rc = sqlite3OsDelete(pPager->pVfs, pPager->zJournal, pPager->extraSync);
 | --- | --- | --- |
 | 200-seed fuzz (100 `DELETE` + 100 `WAL`) | `--mode fuzz --journal both --seeds 200 --ops 45` | **200/200 passed**, 4,891 txns, 4,118 crashes, 1,364 mid-commit cuts, 230 double crashes, 881 `ENOSPC` aborts, 1,449 torn writes (~4s total) |
 | 100-seed 3-conn WAL MVCC | `--mode wal-mvcc --seeds 100 --ops 45` | **100/100 passed**, 1,532 writer commits, 689 overlapping MVCC snapshots, 1,545 snapshot-isolation checks across `PASSIVE`/`TRUNCATE` checkpoints, 705 crashes while readers held read-marks, 325 torn writes |
+| 100-seed `pragma-chaos` | `--mode pragma-chaos --seeds 100 --ops 45` | **100/100 passed**, 2,545 committed txns, 1,966 crashes, 796 mid-commit cuts, 179 double crashes, 464 `ENOSPC` aborts, 601 runtime `DELETE`/`WAL`/`TRUNCATE`/`PERSIST` journal switches, 704 nested `SAVEPOINT` txns, 627 torn writes |
+| Standalone zero-DetLoom upstream bug repro | `sqlite_native_wal_checkpoint_repro` | **PASS** on unmodified SQLite 3.49.1 **and** latest SQLite 3.55.0 (`2026-12-07 c63252be`): reproduces 7/7 `SQLITE_LOCKED` triggers/modes + single-DB self-block (`busy=1`) vs passing `sqlite3_wal_checkpoint_v2` control |
 | Bit-exact replay (`DELETE`) | `--mode replay --journal delete --seed 1 --ops 40` | `PASSED`, `[REPLAY MATCH]`, `TraceHash 0x7c9c145c561ccee6` (18 txns, 3 rollbacks, 6 `VACUUM`s, 18 crashes, 3 mid-commit cuts, 2 double crashes, 6 `ENOSPC` aborts, 4 torn writes) |
 | Bit-exact replay (`WAL`) | `--mode replay --journal wal --seed 2 --ops 40` | `PASSED`, `[REPLAY MATCH]`, `TraceHash 0x60715a737a5d0f76` (15 txns, 1 rollback, 8 checkpoints, 19 crashes, 2 mid-commit cuts, 3 `ENOSPC` aborts, 4 torn writes) |
 | Negative control (`missing-sync`, `DELETE`) | `--mode missing-sync --journal delete --seed 1 --seeds 10 --ops 24 --expect-bug` | Caught `database disk image is malformed (rc=11)`, `[REPLAY MATCH]` (`0x4fb5f240d9e6c3e5`), `ddmin` **25 -> 2 ops** (6 trials), 46 JSONL events rendered via `tools/render_trace.py` |

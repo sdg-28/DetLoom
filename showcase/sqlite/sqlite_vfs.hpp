@@ -11,6 +11,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <set>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -98,6 +99,7 @@ private:
         DetLoomSqliteVfs* vfs;
         char path[256];
         bool delete_on_close;
+        bool dir_sync_needed;
         int lock_level;
     };
 
@@ -117,6 +119,18 @@ private:
         if (observe_cut) {
             observe_cut(seq, op, path, disk_);
         }
+    }
+
+    // Flush pending directory unlink tombstones (models POSIX fsync(dirfd) / UNIXFILE_DIRSYNC).
+    bool sync_directory() {
+        for (const auto& p : pending_dir_unlinks_) {
+            if (!disk_.exists(p)) {
+                const auto res = disk_.fsync_sync(p);
+                if (!res.ok()) return false;
+            }
+        }
+        pending_dir_unlinks_.clear();
+        return true;
     }
 
     static const sqlite3_io_methods* io_methods() {
@@ -219,6 +233,10 @@ private:
         }
         const auto res = f->vfs->disk_.fsync_sync(f->path);
         if (!res.ok()) return SQLITE_IOERR_FSYNC;
+        if (f->dir_sync_needed && f->vfs->durable_delete) {
+            if (!f->vfs->sync_directory()) return SQLITE_IOERR_DIR_FSYNC;
+            f->dir_sync_needed = false;
+        }
         f->vfs->notify_op("fsync", f->path);
         return SQLITE_OK;
     }
@@ -387,11 +405,18 @@ private:
         std::memcpy(f->path, norm.data(), norm.size());
         f->path[norm.size()] = '\0';
 
-        if (!self->disk_.exists(norm)) {
+        const bool existed = self->disk_.exists(norm);
+        if (!existed) {
             if (flags & SQLITE_OPEN_CREATE) {
                 const auto res = self->disk_.write_file_sync(norm, {});
                 if (!res.ok()) {
                     return (res.error == detloom::DiskError::NoSpace) ? SQLITE_FULL : SQLITE_CANTOPEN;
+                }
+                self->pending_dir_unlinks_.erase(norm);
+                // Match SQLite os_unix.c (UNIXFILE_DIRSYNC): newly created journal/WAL files
+                // sync the parent directory on first xSync().
+                if (flags & (SQLITE_OPEN_MAIN_JOURNAL | SQLITE_OPEN_WAL | SQLITE_OPEN_SUPER_JOURNAL)) {
+                    f->dir_sync_needed = true;
                 }
             } else {
                 return SQLITE_CANTOPEN;
@@ -408,9 +433,9 @@ private:
         if (!self->disk_.exists(norm)) return SQLITE_IOERR_DELETE_NOENT;
         const auto res = self->disk_.remove_file_sync(norm);
         if (!res.ok()) return SQLITE_IOERR_DELETE;
+        self->pending_dir_unlinks_.insert(norm);
         if (syncDir && self->durable_delete && !self->omit_fsync) {
-            const auto fres = self->disk_.fsync_sync(norm);
-            if (!fres.ok()) return SQLITE_IOERR_DELETE;
+            if (!self->sync_directory()) return SQLITE_IOERR_DELETE;
         }
         self->notify_op("delete", norm);
         return SQLITE_OK;
@@ -471,6 +496,7 @@ private:
     uint64_t temp_seq_ = 0;
     std::map<std::string, ShmState> shm_files_;
     std::map<std::string, FileLockState> file_locks_;
+    std::set<std::string> pending_dir_unlinks_;
 };
 
 } // namespace detloom_sqlite
