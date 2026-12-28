@@ -195,6 +195,8 @@ int main() {
                           "ATTACH ':memory:' AS a;", "PRAGMA wal_checkpoint(PASSIVE);"));
     run(check_locked_case(dir, "attach_truncate", false,
                           "ATTACH ':memory:' AS a;", "PRAGMA wal_checkpoint(TRUNCATE);"));
+    run(check_locked_case(dir, "attach_noop", false,
+                          "ATTACH ':memory:' AS a;", "PRAGMA wal_checkpoint(NOOP);"));
     run(check_locked_case(dir, "integrity_passive", true,
                           "PRAGMA integrity_check;", "PRAGMA wal_checkpoint(PASSIVE);"));
     run(check_locked_case(dir, "integrity_full", true,
