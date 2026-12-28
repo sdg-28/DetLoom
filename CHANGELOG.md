@@ -4,6 +4,11 @@ All notable changes to **DetLoom** are documented here.
 
 ## [Unreleased] — 2026-12-28
 
+### Upstream Bug Report — SQLite `wal_checkpoint` after fresh WAL switch
+- **Reported to official SQLite Bug Forum:** [thread `db14d43b0e38`](https://sqlite.org/bugs/forumpost/db14d43b0e38de4c10c87e5b4c236c560d9b006d879d34073ecf92c7403b7f17) (2026-12-28 07:49 UTC, anonymous guest post; state `Awaiting Moderator Approval`). Self-contained Markdown report with 3-line SQL repro, root cause, C API control, and disclosed environment (Windows x64, official 3.55.0 CLI + MinGW GCC 15.2.0; Linux/MSVC not tested).
+- **Evidence strengthened:** added `PRAGMA wal_checkpoint(NOOP)` to `showcase/sqlite/native_wal_checkpoint_repro.cpp` (8/8 `SQLITE_LOCKED` trigger/mode cases + single-DB self-block vs C API control); verified all five modes with the official SQLite 3.55.0 Windows CLI on a fresh DB; CTest passes.
+- **Docs:** added `docs/UPSTREAM_SQLITE_WAL_CHECKPOINT_BUG.md`; refined root-cause wording and line references in `docs/CASE_STUDY_SQLITE.md` and `docs/TECHNICAL_POSTMORTEM.md`.
+
 ### Upstream Follow-Up — `eBay/NuRaft#699`
 - **Pull request opened:** [`eBay/NuRaft#699`](https://github.com/eBay/NuRaft/pull/699) (`sdg-28:fix-695-next-log-idx-clamp` → `eBay/NuRaft:master` at `063bb93e`), 2 commits, 4 files, +217/-0; open, not merged.
   - `af92f4a` — clamp peer `next_log_idx` in `create_append_entries_req()` (`src/handle_append_entries.cxx` +8; author `budspencersp`).

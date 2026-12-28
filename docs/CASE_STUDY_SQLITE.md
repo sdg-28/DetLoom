@@ -78,6 +78,7 @@ Extending the harness with `--mode pragma-chaos` (`PRAGMA auto_vacuum = FULL`, n
      4. **Manifestation A (`SQLITE_LOCKED`)**: `sqlite3Checkpoint()` (`sqlite3.c:195303-195305`) loops over all open database slots, and `sqlite3BtreeCheckpoint()` (`sqlite3.c:85578`) hits `pBt->inTransaction != TRANS_NONE` on a `temp`/`ATTACH`ed B-tree, returning `SQLITE_LOCKED (rc=6)` across every checkpoint mode (`PASSIVE`, `FULL`, `RESTART`, `TRUNCATE`, `NOOP`).
      5. **Manifestation B (Single-DB Self-Block `busy=1`)**: Even with a single database (no `temp`, no `ATTACH`, no active transactions on any connection), when another idle connection commits a WAL frame before `c1` runs `PRAGMA main.wal_checkpoint(TRUNCATE);`, the first call returns `busy=1, log=1, checkpointed=1` (failing to truncate the WAL) while a 2nd call succeeds (`busy=0, log=0, checkpointed=0`).
      6. **Control**: Calling the C API `sqlite3_wal_checkpoint_v2(db, NULL, SQLITE_CHECKPOINT_TRUNCATE, ...)` on the exact same state succeeds (`rc=0, log=0, ckpt=0`).
+   - **Upstream report:** posted to the official SQLite Bug Forum on 2026-12-28 as [`SQLITE_LOCKED` from `wal_checkpoint` on a fresh WAL database](https://sqlite.org/bugs/forumpost/db14d43b0e38de4c10c87e5b4c236c560d9b006d879d34073ecf92c7403b7f17) (anonymous guest post, `Awaiting Moderator Approval` at submission); details in [`UPSTREAM_SQLITE_WAL_CHECKPOINT_BUG.md`](UPSTREAM_SQLITE_WAL_CHECKPOINT_BUG.md).
 
 ---
 
