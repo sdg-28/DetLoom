@@ -1,6 +1,6 @@
 # DetLoom v1.1.0 Release Notes
 
-> **Release Scope Note**: Git tag `v1.1.0` was initially placed at `e5b28d8`; subsequent commits `fd84b7f` and `9836ec0` added NuRaft Jepsen linearizability, SQLite 3-connection WAL MVCC, LevelDB `snapshot-mvcc`, and the real Asio TCP reproducer for `eBay/NuRaft#695`. Publish the GitHub Release from the final target tag/commit (e.g., `v1.2.0` or an updated release tag) matching the full feature set below.
+> **Release Scope Note**: Git tag `v1.1.0` was initially placed at `e5b28d8`; subsequent commits `fd84b7f`, `9836ec0`, and `53315a3` added NuRaft Jepsen linearizability, SQLite 3-connection WAL MVCC, LevelDB `snapshot-mvcc`, the real Asio TCP reproducer for `eBay/NuRaft#695`, and related fixes. **This historical note is superseded by [`RELEASE_NOTES_v1.2.0.md`](RELEASE_NOTES_v1.2.0.md), which is the first GitHub Release and covers the complete feature set above plus v1.2.0 additions.**
 
 ## Highlights
 
@@ -31,9 +31,11 @@ This release validates DetLoom end-to-end across **three unmodified production C
 
 ## Cross-Platform CI Verification
 
-Verified on GitHub Actions (Run [`51758225621`](https://github.com/sdg-28/DetLoom/actions/runs/51758225621) & [`51754888551`](https://github.com/sdg-28/DetLoom/actions/runs/51754888551)):
-- **DetLoom Core**: Ubuntu GCC Release (`-Werror`), Ubuntu GCC ASan+UBSan, Ubuntu Clang Release, Windows MSVC Release (`/W4 /WX`), macOS AppleClang Release, plus downstream `find_package(DetLoom REQUIRED)` consumer verification.
+Verified on GitHub Actions run [`51887955638`](https://github.com/sdg-28/DetLoom/actions/runs/51887955638) (CI #21, commit `53315a3`, **14/14 jobs green**; the earlier successful run [`51758225621`](https://github.com/sdg-28/DetLoom/actions/runs/51758225621) / #20 was also 14/14 green):
+- **DetLoom Core (5 jobs)**: Ubuntu GCC Release (`-Werror`), Ubuntu GCC ASan+UBSan, Ubuntu Clang Release, Windows MSVC Release (`/W4 /WX`), macOS AppleClang Release, including downstream `find_package(DetLoom REQUIRED)` consumer verification.
 - **Showcases (9/9 jobs green)**: NuRaft, LevelDB, and SQLite 3.49.1 each verified under Ubuntu GCC Release, Ubuntu GCC ASan+UBSan (zero memory leaks / UB), and Windows MSVC Release (`/W4 /WX`).
+
+*(Correction 2026-12-28: an earlier revision of this file cited run `51754888551` (#19), which failed during macOS runner acquisition and must not be used as verification evidence.)*
 
 ## Quick Start
 

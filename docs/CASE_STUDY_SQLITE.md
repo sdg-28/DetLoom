@@ -1,6 +1,6 @@
 # Case Study: Unmodified SQLite 3.49.1 VFS Crash-Consistency Fuzzing on DetLoom
 
-This case study documents DetLoom's third real-world integration target: **unmodified [SQLite 3.49.1](https://www.sqlite.org/2025/sqlite-amalgamation-3490100.zip)** (official amalgamation, SHA-256 verified verbatim by CMake `FetchContent`: `6cebd1d8403fc58c30e93939b246f3e6e58d0765a5cd50546f16c00fd805d2c3`), bridged through a custom ~395 LOC single-threaded `sqlite3_vfs` (`showcase/sqlite/sqlite_vfs.hpp`) directly onto `detloom::VirtualDisk`.
+This case study documents DetLoom's third real-world integration target: **unmodified [SQLite 3.49.1](https://www.sqlite.org/2025/sqlite-amalgamation-3490100.zip)** (official amalgamation, SHA-256 verified verbatim by CMake `FetchContent`: `6cebd1d8403fc58c30e93939b246f3e6e58d0765a5cd50546f16c00fd805d2c3`), bridged through a custom ~500 LOC single-threaded `sqlite3_vfs` (`showcase/sqlite/sqlite_vfs.hpp`) directly onto `detloom::VirtualDisk`.
 
 Together with [`eBay/NuRaft`](CASE_STUDY_NURAFT.md) (distributed Raft consensus) and [`google/leveldb`](CASE_STUDY_LEVELDB.md) (LSM-Tree storage), SQLite validates DetLoom on a **B-Tree relational SQL engine** exercising page-level `pwrite_sync` / `pread_sync` / `ftruncate_sync` / `fsync_sync` / `remove_file_sync`, **both** rollback journal (`DELETE`) and write-ahead log (`WAL`) recovery paths, volatile WAL shared-memory (`-shm`) reconstruction after power loss, and **100% single-threaded bit-exact replay**.
 

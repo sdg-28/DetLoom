@@ -18,7 +18,7 @@ DetLoom was engineered specifically to tear down those three barriers: keep the 
 
 ## 2. Case Study 1 — `eBay/NuRaft`: Three-Layer Verification Closure (`#695`) & Jepsen Linearizability
 
-### Integration Seam (~970 LOC adapter, 0 lines of NuRaft modified)
+### Integration Seam (~1,600 LOC adapter, 0 lines of NuRaft modified)
 We compiled unmodified [`eBay/NuRaft @ 063bb93e`](https://github.com/eBay/NuRaft/commit/063bb93e5d56200e75209c7651de39e44bfc2694) verbatim and replaced its OS threads, timers, Asio sockets, and disk with:
 - `DetLoomGlobalMgr` (`nuraft::global_mgr`) -> schedules `exec_append()` and `exec_commit()` onto DetLoom's single-threaded scheduler.
 - `DetLoomTimerScheduler` (`nuraft::delayed_task_scheduler`) -> virtual timers with deterministic integer sequence IDs (never pointer-keyed map iteration).
@@ -40,6 +40,8 @@ To ensure zero doubt about simulator fidelity, we reproduced both `N8` and `N16`
 | **1. Discovery & Shrinking** | DetLoom single-threaded scheduler + `VirtualDisk` | Yes (`--mode snapshot-chaos`) | Seed 2 hits `N8` @ `3065.80 ms` (`0x172ac283ea1e68d9`); `ddmin` shrinks `13 -> 4` events |
 | **2. Native Unit Repro** | NuRaft's own `FakeNetwork` + `inmem_log_store` + `TestSm` ([`native_pr657_repro.cxx`](../showcase/nuraft/native_pr657_repro.cxx)) | **No (0 DetLoom headers)** | Both `n8` and `n16` abort Leader `S3`; local 2-file candidate patch passes both |
 | **3. Real Asio TCP** | 3 `nuraft::raft_launcher` nodes over real `127.0.0.1:21101..21103` TCP sockets + `asio_service` + real OS threads ([`native_pr657_asio_repro.cxx`](../showcase/nuraft/native_pr657_asio_repro.cxx)) | **No (0 DetLoom, 0 FakeNetwork)** | `n8` aborts `S3` with `exit_code=-8` (`Peer's lastLogIndex is too large 17 v.s. 14`); `n16` aborts `S3` with `exit_code=-16` |
+
+**Upstream follow-up and fix verification (2026-12-27/28):** A community contributor (`budspencersp`, `author_association: NONE` — not a maintainer) independently confirmed both exits on pinned `063bb93e` in [`eBay/NuRaft#695`](https://github.com/eBay/NuRaft/issues/695#issuecomment-8132664832) and posted an alternative fix that clamps the peer's `next_log_idx` at the use site in `create_append_entries_req` (the leader's log end, or the leader's last snapshot end + 1 while the peer waits for a snapshot). DetLoom independently applied that proposal to a scratch copy of `063bb93e`: both native `n8`/`n16` cases survive (`[SURVIVED]`, exit 0) and the DST `snapshot-chaos` failures disappear (Seed 2; 25/25 seeds; 50/50 seeds at `--max-append-size 100`), while unrelated controls (`chaos` Seed 10 `RaftStateMachineSafety`, fingerprint `0x2c1cd5137c909e7d`; `membership-chaos` 25/25) are unchanged. As of 2026-12-28 the proposal is **not merged upstream** (NuRaft `master` HEAD is still `063bb93e`); full evidence is in [`UPSTREAM_695_FIX_VERIFICATION.md`](UPSTREAM_695_FIX_VERIFICATION.md), and the patch is archived as a non-build provenance file at [`showcase/nuraft/patches/upstream-695-community-alt.patch`](../showcase/nuraft/patches/upstream-695-community-alt.patch).
 
 ### Finding 2: Jepsen-Style Linearizability & Stale-Read Proof
 Wiring DetLoom's Wing-Gong / Porcupine `LinearizabilityChecker` directly into three concurrent client coroutines against unmodified `eBay/NuRaft` (`max_append_size = 100`):
@@ -64,7 +66,7 @@ Verified results on unmodified LevelDB 1.23 (no upstream LevelDB defects observe
 
 ## 4. Case Study 3 — `SQLite 3.49.1` VFS: Nested Double-Crash, `ENOSPC`, and 3-Connection WAL MVCC
 
-Bridging the unmodified SHA-256-verified SQLite 3.49.1 amalgamation (`SQLITE_THREADSAFE=0`) via a ~395 LOC single-threaded `sqlite3_vfs` v2 (`DetLoomSqliteVfs`) surfaced two textbook real-world lessons on Day 1:
+Bridging the unmodified SHA-256-verified SQLite 3.49.1 amalgamation (`SQLITE_THREADSAFE=0`) via a ~500 LOC single-threaded `sqlite3_vfs` v2 (`DetLoomSqliteVfs`) surfaced two textbook real-world lessons on Day 1:
 
 1. **`PRAGMA synchronous = FULL` vs `EXTRA` durability (`sqlite3.c:59430`)**: Under `FULL`, SQLite intentionally passes `syncDir = 0` to `xDelete(zJournal, pPager->extraSync)`. `VirtualDisk` immediately rolled back the unsynced journal unlink on power loss, resurrecting the hot journal and rolling back a `COMMIT`ted transaction. Even in `WAL` mode, running `PRAGMA journal_mode = WAL` *before* `PRAGMA synchronous = EXTRA` leaves the initial `DELETE -> WAL` header-switch journal unlink unsynced (`ddmin` shrank 33 ops -> 1 `crash_live` in 6 trials). Setting `PRAGMA synchronous = EXTRA` first guarantees strict post-`COMMIT` durability in both modes.
 2. **Process-global PRNG trap**: SQLite's `sqlite3_randomness()` seeds from the **default** VFS (`sqlite3_vfs_find(0)`) once per process. Registering `DetLoomSqliteVfs` as default and calling `sqlite3_randomness(0, 0)` before each run unlocked 100% single-threaded bit-exact `[REPLAY MATCH]`.

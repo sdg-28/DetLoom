@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(DetLoom VERSION 1.1.0 LANGUAGES CXX)
+project(DetLoom VERSION 1.2.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -70,6 +70,7 @@ if(DETLOOM_BUILD_TESTS)
         detloom_rpc_profiles:tests/test_rpc_profiles.cpp
         detloom_async_lin:tests/test_async_lin.cpp
         detloom_boundaries:tests/test_boundaries.cpp
+        detloom_failpoint:tests/test_failpoint.cpp
     )
 
     foreach(entry ${DETLOOM_TEST_TARGETS})
@@ -89,6 +90,7 @@ if(DETLOOM_BUILD_EXAMPLES)
         raft_election_demo:examples/raft_election_demo.cpp
         io_adapter_demo:examples/io_adapter_demo.cpp
         linearizability_kv_demo:examples/linearizability_kv_demo.cpp
+        failpoint_demo:examples/failpoint_demo.cpp
     )
 
     foreach(entry ${DETLOOM_DEMO_TARGETS})

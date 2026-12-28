@@ -1,0 +1,54 @@
+# =============================================================================
+# Community-contributor alternative fix for eBay/NuRaft#695:
+#   N8_peer_last_log_idx_too_large / N16_snapshot_for_peer_not_found
+#
+# Provenance (captured 2026-12-28):
+#   Issue:  https://github.com/eBay/NuRaft/issues/695
+#   Comment: https://github.com/eBay/NuRaft/issues/695#issuecomment-8132664832
+#   Author: budspencersp (GitHub user 142177201, author_association: NONE —
+#           community contributor, NOT a NuRaft maintainer)
+#   Posted: 2026-12-27 23:01:18 UTC
+#   Pinned target commit: 063bb93e5d56200e75209c7651de39e44bfc2694
+#
+# What this patch does (verbatim from the issue comment):
+#   "We repaired it in another place: the number is limited where it is used,
+#    to the end of the leader's log or, while the peer waits for a snapshot,
+#    to the end of the leader's last snapshot. A limit only at the places that
+#    store the number was not enough in our tests, because
+#    handle_install_snapshot_resp() stores the number of a declined snapshot
+#    in the same way. We did not test the patch above [the two-file patch
+#    proposed in the issue body]."
+#
+# Status as of 2026-12-28:
+#   - This is a community-contributor proposal posted in an issue comment. It is
+#     NOT an upstream commit, NOT an upstream-merged PR, and NOT endorsed by the
+#     NuRaft maintainers. master HEAD is still 063bb93e (Dec 19 2026); the
+#     open PR list (#635, #642, #686, #690, #691, #693, #694) contains no PR
+#     referencing #695, and no commit references the issue.
+#
+# This file is a provenance record ONLY: it is not wired into any DetLoom build
+# target. It was applied only to throwaway scratch copies of the pinned source
+# during verification; the pristine pinned checkout was never modified.
+#
+# Adaptation note: only the diff metadata (hunk header) and line endings were
+# kept consistent with the local checkout; the code changes are verbatim from
+# the comment. The source file uses CRLF; this patch file uses CRLF as well.
+# =============================================================================
+
+--- a/src/handle_append_entries.cxx
++++ b/src/handle_append_entries.cxx
+@@ -489,6 +489,14 @@
+         if (custom_last_log_idx > 0) {
+             last_log_idx = custom_last_log_idx;
+         } else {
++            // The log of the peer may be longer than mine or, while it waits
++            // for a snapshot, than my snapshot.
++            ulong limit = cur_nxt_idx;
++            if (p.is_snapshot_sync_needed()) {
++                ptr<snapshot> snp = get_last_snapshot();
++                if (snp) limit = snp->get_last_log_idx() + 1;
++            }
++            if (p.get_next_log_idx() > limit) p.set_next_log_idx(limit);
+             last_log_idx = p.get_next_log_idx() - 1;
+         }
+     }

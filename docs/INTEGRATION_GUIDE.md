@@ -69,3 +69,74 @@ Always verify determinism by running the same seed twice and checking `sim1.trac
       /*try_empty=*/false);
   ```
 - **Always run ASan + UBSan on showcases**: Real deserialization and lifecycle bugs in adapters and third-party libraries surface fastest under `-DDETLOOM_SANITIZERS=ON`. For third-party targets compiled with `-fno-rtti` (like LevelDB), attach `INTERFACE -fno-sanitize=vptr` on the third-party target linked after `detloom::detloom`.
+
+---
+
+## 5. Failpoints / Buggify（代码内命名故障点）
+
+Chaos/EBS fault injection acts on the **system boundary**: host crashes, network partitions, clock jumps, disk faults. A failpoint (FoundationDB `BUGGIFY` / `fail-rs` `fail_point` style) sits **inside the SUT code path**: you name a branch in an error handler, retry path, or recovery routine, and the harness decides deterministically whether that branch is exercised on a given seed.
+
+### When to use which
+
+| Mechanism | Lives at | Injects | Example |
+| --- | --- | --- | --- |
+| Chaos `FaultSchedule` / `FaultAction` | Boundary between hosts | Crash, restart, partition, pause, clock jump, heal | Kill a follower mid-election |
+| Disk / network fault config | I/O boundary | Dropped packets, duplicates, torn writes, missing fsync | Write returns an I/O error |
+| **Failpoint (this section)** | **SUT code branch** | A named internal branch fires probabilistically and a bounded number of times | Commit hits a transient retry once; a recovery branch runs once |
+
+### API
+
+```cpp
+#include "detloom/detloom.hpp"
+
+// Per-point configuration (detloom::FailpointConfig).
+//   enabled     master switch; false => should_fire() is always false.
+//   probability chance per evaluation, clamped to [0, 1]; NaN is treated as 0.
+//   max_fires   cap on total fires; 0 means unlimited.
+sim.set_failpoint("txn.retry", detloom::FailpointConfig{/*enabled=*/true, /*prob=*/0.5, /*max_fires=*/0});
+sim.set_failpoint("txn.commit.disk_full", detloom::FailpointConfig{true, 1.0, 1});
+
+// Inside the SUT adapter / host coroutine:
+if (DETLOOM_FAILPOINT("txn.commit.disk_full")) {
+    // Recovery branch: replay the commit after the simulated one-off failure.
+} else if (detloom::failpoint::should_fire("txn.retry")) {
+    // Transient branch: one retry after a short virtual backoff.
+}
+
+// Read-only inspection (no RNG draw, no state change):
+detloom::failpoint::triggered("txn.retry");      // true if fired >= 1 time
+detloom::failpoint::fire_count("txn.retry");     // total fires so far
+sim.failpoints().snapshot();                       // all configured points + counts
+sim.clear_failpoints();                           // remove every point
+```
+
+### Determinism and coverage
+
+- Sampling uses an **independent RNG stream** forked from the Sim seed (tag `"failpoint"`). It never consumes `root_rng()`, so existing traces and fingerprints are unchanged when no failpoint is configured or evaluated.
+- Missing / disabled / capped / probability-0 points return false **without drawing a sample**, so they do not advance the stream. Same seed + same call sequence ⇒ identical fire sequence; re-running a seed reproduces the same sequence.
+- Each fire records the coverage milestone `failpoint:<name>`, so you can guard branches with the existing coverage machinery:
+
+```cpp
+sim.expect_sometimes("failpoint:txn.commit.disk_full");
+// ... run the campaign ...
+sim.unmet_sometimes(); // missing milestones show up here
+```
+
+### Threading contract
+
+- Helpers read/write only the current thread's binding and the active Sim's own registry; there is no process-global mutable shared state. Call them **only from the simulation thread that owns the Sim**.
+- In `run_campaign` each worker thread constructs its own `Sim`, so registries never cross threads and results are bit-exact across `threads=1` and `threads=4`.
+- If the SUT spawns its own OS threads, those threads must route back to a simulation thread (e.g. via `Scheduler::schedule_host_now`) before touching a failpoint; a thread with no live bound Sim observes all points as inactive.
+
+### Lifecycle rules
+
+- The recommended contract is **same-thread construction and destruction**. Each thread keeps a stack of `shared_ptr` binding states; the stack back is the active Sim.
+- Nested Sim objects should be destructed in **LIFO order**. Non-LIFO deletion on the same thread is safe: the destructor sets its state inactive and removes its own stack entry from wherever it sits, leaving the other live Sim's entry as the active back.
+- Destructing a Sim on another thread is **memory-safe but not recommended**: that destructor cannot remove the entry from the original thread's stack. The original thread keeps a `shared_ptr` to the inactive binding state, so no dangling pointer is dereferenced; helpers see the inactive flag and return `false` / `0`, and the stale placeholder is reclaimed when the original thread exits.
+- After a Sim has been destroyed, its failpoints must not be referenced; helpers on an expired binding return `false` / `0` without touching freed memory.
+
+### Known limits
+
+- Probability is evaluated per call, not per operation; there is no automatic delay, hang, or panic — the branch code itself decides what happens when the point fires.
+- Invalid probability values are normalized safely (NaN → 0, outside `[0,1]` clamped), not rejected; `max_fires` counts fires within one Sim only.
+- As of this writing no production SUT adapter has been wired to the failpoint API; behavior is covered by `tests/test_failpoint.cpp` and the self-checking `examples/failpoint_demo.cpp` (seed 42: retry branch 6 fires, recovery branch 1 fire, replay TraceHash `0xddb758877252ab49`, repeated runs MATCH).

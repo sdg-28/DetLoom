@@ -2,10 +2,12 @@
 #include "detloom/rpc.hpp"
 #include "detloom/sim.hpp"
 
+#include <climits>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -251,11 +253,212 @@ static void test_generic_ddmin_shrink_template() {
               << " in " << res.trials_run << " trials)\n";
 }
 
+static void test_json_roundtrip_all_actions() {
+    FaultSchedule sched;
+    const std::string weird = "quote\" backslash\\ tab\t nl\n unicode café 中文 😀 \x01";
+    sched.events.push_back(FaultEvent{TimePoint{0}, FaultAction::CrashHost, weird, weird, 0});
+    sched.events.push_back(FaultEvent{TimePoint{1'000'000}, FaultAction::RestartHost, "n1", "", 0});
+    sched.events.push_back(FaultEvent{TimePoint{2'000'000}, FaultAction::Partition, "n1", "n2", 0});
+    sched.events.push_back(FaultEvent{TimePoint{3'000'000}, FaultAction::PartitionOneway, "n1", "n2", 0});
+    sched.events.push_back(FaultEvent{TimePoint{4'000'000}, FaultAction::Heal, "n1", "n2", 0});
+    sched.events.push_back(FaultEvent{TimePoint{5'000'000}, FaultAction::HealAll, "*", "*", 0});
+    sched.events.push_back(FaultEvent{TimePoint{6'000'000}, FaultAction::ClockJump, "n1", "", INT64_MIN});
+    sched.events.push_back(FaultEvent{TimePoint{7'000'000}, FaultAction::SetClockDrift, "n1", "", INT64_MAX});
+    sched.events.push_back(FaultEvent{TimePoint{8'000'000}, FaultAction::PauseHost, "n1", "", -12345});
+    sched.events.push_back(FaultEvent{TimePoint{9'000'000}, FaultAction::PartitionGroup, " n1 , n2 ", "n3, n4", 3});
+    // Duplicate event at the same timestamp: relative order must be preserved.
+    sched.events.push_back(FaultEvent{TimePoint{9'000'000}, FaultAction::HealAll, "dup", "dup", -7});
+    sched.events.push_back(FaultEvent{TimePoint{INT64_MAX}, FaultAction::HealAll, "", "", 0});
+
+    const std::string text = sched.to_json();
+    CHECK(sched.to_json() == text); // deterministic serialization
+
+    std::string err;
+    auto back = FaultSchedule::from_json(text, &err);
+    CHECK(back.has_value());
+    CHECK(back->events.size() == sched.events.size());
+    for (size_t i = 0; i < sched.events.size(); ++i) {
+        const FaultEvent& a = sched.events[i];
+        const FaultEvent& b = back->events[i];
+        CHECK(a.at.ns == b.at.ns);
+        CHECK(a.action == b.action);
+        CHECK(a.target_a == b.target_a);
+        CHECK(a.target_b == b.target_b);
+        CHECK(a.param == b.param);
+        CHECK(a.describe() == b.describe());
+    }
+    // Canonical round-trip: re-serializing the parsed schedule yields identical text.
+    CHECK(back->to_json() == text);
+}
+
+static void test_json_empty_schedule_roundtrip() {
+    FaultSchedule empty;
+    std::string err;
+    auto back = FaultSchedule::from_json(empty.to_json(), &err);
+    CHECK(back.has_value());
+    CHECK(back->empty());
+    CHECK(back->to_json() == empty.to_json());
+}
+
+static void test_json_rejects_malformed_inputs() {
+    const std::vector<std::string> bad = {
+        "",
+        "   ",
+        "[]",
+        "\"str\"",
+        "123",
+        "true",
+        "null",
+        "{}",
+        "{\"version\":2,\"events\":[]}",
+        "{\"version\":\"1\",\"events\":[]}",
+        "{\"version\":1}",
+        "{\"events\":[]}",
+        "{\"version\":1,\"events\":{},\"unknown\":1}",
+        "{\"version\":1,\"events\":[123]}",
+        "{\"version\":1,\"events\":[{\"at_ns\":0,\"action\":\"crash_host\",\"target_a\":\"\",\"target_b\":\"\",\"param\":0},{",
+        "{\"version\":1,\"events\":[{\"action\":\"crash_host\",\"target_a\":\"\",\"target_b\":\"\",\"param\":0}]}",
+        "{\"version\":1,\"events\":[{\"at_ns\":-1,\"action\":\"crash_host\",\"target_a\":\"\",\"target_b\":\"\",\"param\":0}]}",
+        "{\"version\":1,\"events\":[{\"at_ns\":0,\"action\":\"explode\",\"target_a\":\"\",\"target_b\":\"\",\"param\":0}]}",
+        "{\"version\":1,\"events\":[{\"at_ns\":0,\"action\":\"heal_all\",\"target_a\":\"\",\"target_b\":\"\",\"param\":\"x\"}]}",
+        "{\"version\":1,\"events\":[{\"at_ns\":0,\"action\":\"heal_all\",\"target_a\":\"\",\"target_b\":\"\",\"param\":99999999999999999999}]}",
+        "{\"version\":1,\"events\":[{\"at_ns\":99999999999999999999,\"action\":\"heal_all\",\"target_a\":\"\",\"target_b\":\"\",\"param\":0}]}",
+        "{\"version\":1,\"events\":[{\"at_ns\":0,\"action\":\"heal_all\",\"target_a\":\"\",\"target_b\":\"\",\"param\":0,\"extra\":1}]}",
+        "{\"version\":1,\"events\":[{\"at_ns\":0,\"at_ns\":0,\"action\":\"heal_all\",\"target_a\":\"\",\"target_b\":\"\",\"param\":0}]}",
+        "{\"version\":1,\"events\":[]} garbage",
+        "{\"version\":1,\"events\":[{\"at_ns\":0,\"action\":\"heal_all\",\"target_a\":\"a\\xz\",\"target_b\":\"\",\"param\":0}]}",
+        "{\"version\":1,\"events\":[{\"at_ns\":0,\"action\":\"heal_all\",\"target_a\":\"\\uZZZZ\",\"target_b\":\"\",\"param\":0}]}",
+        "{\"version\":1,\"events\":[{\"at_ns\":0,\"action\":\"heal_all\",\"target_a\":\"\\uD800\",\"target_b\":\"\",\"param\":0}]}",
+        "{\"version\":1,\"events\":[{\"at_ns\":0,\"action\":\"heal_all\",\"target_a\":\"\\uDC00\\uD800\",\"target_b\":\"\",\"param\":0}]}",
+        "{\"version\":1,\"events\":[{\"at_ns\":0,\"action\":\"heal_all\",\"target_a\":\"a\nb\",\"target_b\":\"\",\"param\":0}]}",
+        "{\"version\":1,\"events\":[{\"at_ns\":1.5,\"action\":\"heal_all\",\"target_a\":\"\",\"target_b\":\"\",\"param\":0}]}",
+        "{\"version\":1,\"events\":[{\"at_ns\":0,\"action\":\"heal_all\",\"target_a\":\"abc",
+        "{\"version\":1,\"events\":[{\"at_ns\":0}",
+        "{\"version\":1,\"events\":[{\"at_ns\":0,\"action\":\"heal_all\",\"target_a\":\"\",\"target_b\":\"\",\"param\":0}]",
+        "{\"version\":1,\"events\":[{\"at_ns\":00,\"action\":\"heal_all\",\"target_a\":\"\",\"target_b\":\"\",\"param\":0}]}",
+        // at_ns one above int64 max (overflow).
+        "{\"version\":1,\"events\":[{\"at_ns\":9223372036854775808,\"action\":\"heal_all\",\"target_a\":\"\",\"target_b\":\"\",\"param\":0}]}",
+        // param one above int64 max (overflow).
+        "{\"version\":1,\"events\":[{\"at_ns\":0,\"action\":\"heal_all\",\"target_a\":\"\",\"target_b\":\"\",\"param\":9223372036854775808}]}",
+        // Exponent form is rejected.
+        "{\"version\":1,\"events\":[{\"at_ns\":1e3,\"action\":\"heal_all\",\"target_a\":\"\",\"target_b\":\"\",\"param\":0}]}",
+        // Leading '+' is rejected.
+        "{\"version\":1,\"events\":[{\"at_ns\":+5,\"action\":\"heal_all\",\"target_a\":\"\",\"target_b\":\"\",\"param\":0}]}",
+        // version must be an integer, not a bool.
+        "{\"version\":true,\"events\":[]}",
+        // Duplicate top-level version field is rejected.
+        "{\"version\":1,\"version\":1,\"events\":[]}",
+        // A second JSON document after the first is trailing garbage.
+        "{\"version\":1,\"events\":[]} {\"version\":1,\"events\":[]}",
+    };
+    for (const std::string& text : bad) {
+        std::string err;
+        const auto res = FaultSchedule::from_json(text, &err);
+        CHECK(!res.has_value());
+        CHECK(!err.empty());
+    }
+
+    // Field order may vary; a valid reordered document must still parse.
+    const std::string ok =
+        "{\"events\":[{\"param\":0,\"target_b\":\"\",\"target_a\":\"h\",\"action\":\"crash_host\",\"at_ns\":0}],\"version\":1}";
+    std::string err;
+    const auto ok_res = FaultSchedule::from_json(ok, &err);
+    CHECK(ok_res.has_value());
+    CHECK(ok_res->events.size() == 1);
+
+    // "-0" parses to zero and is accepted: at_ns 0 is non-negative, param -0 is 0.
+    const std::string zero =
+        "{\"version\":1,\"events\":[{\"at_ns\":-0,\"action\":\"heal_all\",\"target_a\":\"\",\"target_b\":\"\",\"param\":-0}]}";
+    const auto zero_res = FaultSchedule::from_json(zero, &err);
+    CHECK(zero_res.has_value());
+    CHECK(zero_res->events.size() == 1);
+    CHECK(zero_res->events[0].at.ns == 0);
+    CHECK(zero_res->events[0].param == 0);
+}
+
+static void test_file_save_load_roundtrip() {
+    namespace fs = std::filesystem;
+    const fs::path path = fs::temp_directory_path() / "detloom_schedule_io_roundtrip.json";
+
+    FaultSchedule sched;
+    sched.events.push_back(FaultEvent{TimePoint::epoch() + 10_ms, FaultAction::PartitionGroup,
+                                      "a, b", "c,d", 3});
+    sched.events.push_back(FaultEvent{TimePoint::epoch() + 20_ms, FaultAction::ClockJump,
+                                      "n1", "", INT64_MIN});
+
+    std::string err;
+    CHECK(save_fault_schedule(path.string(), sched, &err));
+    CHECK(err.empty());
+
+    // File content must equal the deterministic to_json() output byte-for-byte.
+    {
+        std::ifstream ifs(path, std::ios::binary);
+        CHECK(ifs.good());
+        std::ostringstream ss;
+        ss << ifs.rdbuf();
+        CHECK(ss.str() == sched.to_json());
+    }
+
+    auto loaded = load_fault_schedule(path.string(), &err);
+    CHECK(loaded.has_value());
+    CHECK(loaded->events.size() == sched.events.size());
+    CHECK(loaded->events[0].target_a == "a, b");
+    CHECK(loaded->events[0].param == 3);
+    CHECK(loaded->events[1].param == INT64_MIN);
+    CHECK(loaded->summary() == sched.summary());
+
+    // Missing file -> nullopt + non-empty readable error.
+    const fs::path missing = fs::temp_directory_path() / "detloom_missing_schedule_file.json";
+    const auto missing_res = load_fault_schedule(missing.string(), &err);
+    CHECK(!missing_res.has_value());
+    CHECK(!err.empty());
+
+    std::error_code ec;
+    fs::remove(path, ec);
+}
+
+static void test_json_semantic_fidelity() {
+    const uint64_t seed = 4242;
+    Rng chaos_rng(seed);
+    ChaosConfig ccfg;
+    ccfg.num_events = 20;
+    ccfg.horizon = 1_s;
+    ccfg.group_partition_weight = 0.2;
+    ccfg.pause_weight = 0.1;
+    const FaultSchedule original = generate_fault_schedule(chaos_rng, {"n1", "n2", "n3"}, ccfg);
+
+    std::string err;
+    const auto loaded = FaultSchedule::from_json(original.to_json(), &err);
+    CHECK(loaded.has_value());
+    CHECK(loaded->events.size() == original.events.size());
+    CHECK(original.summary() == loaded->summary());
+
+    auto run = [&](const FaultSchedule& sched) {
+        Sim sim(seed, true);
+        sim.register_host("n1", [](HostContext& ctx) -> Task { co_await ctx.sleep(2_s); });
+        sim.register_host("n2", [](HostContext& ctx) -> Task { co_await ctx.sleep(2_s); });
+        sim.register_host("n3", [](HostContext& ctx) -> Task { co_await ctx.sleep(2_s); });
+        sched.apply(sim);
+        sim.run_for(2_s);
+        return std::make_pair(sim.trace().fingerprint(), sim.trace().event_count());
+    };
+
+    const auto [fp_orig, count_orig] = run(original);
+    const auto [fp_loaded, count_loaded] = run(*loaded);
+    CHECK(fp_orig == fp_loaded);
+    CHECK(count_orig == count_loaded);
+}
+
 int main() {
     test_scheduler_boundary_and_clock_drift();
     test_ddmin_fault_schedule_shrinker();
     test_partition_group_atomic_cut_and_describe();
     test_generic_ddmin_shrink_template();
-    std::cout << "tests/test_chaos_shrink.cpp: " << 4 << " tests passed.\n";
+    test_json_roundtrip_all_actions();
+    test_json_empty_schedule_roundtrip();
+    test_json_rejects_malformed_inputs();
+    test_file_save_load_roundtrip();
+    test_json_semantic_fidelity();
+    std::cout << "tests/test_chaos_shrink.cpp: " << 9 << " tests passed.\n";
     return 0;
 }

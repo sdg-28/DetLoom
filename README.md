@@ -6,11 +6,13 @@
 
 > **Design focus:** Many DST frameworks require rewriting the system under test around framework-specific coroutines and only ship synthetic demos. DetLoom provides both C++20 coroutine and synchronous/callback integration seams so existing C/C++ codebases can run deterministically under network partitions, host pauses, and crash-consistent storage faults.
 
+> **What's new in v1.2.0 (2026-12-28):** deterministic code-internal **Failpoint / Buggify** registry (`detloom/failpoint.hpp`), **`FaultSchedule` JSON persistence** for portable regression artifacts, and independent verification of a community-proposed fix for [`eBay/NuRaft#695`](https://github.com/eBay/NuRaft/issues/695) (both native `N8`/`N16` repros and DST `snapshot-chaos` campaigns; not merged upstream). See [`docs/RELEASE_NOTES_v1.2.0.md`](docs/RELEASE_NOTES_v1.2.0.md) and [`docs/UPSTREAM_695_FIX_VERIFICATION.md`](docs/UPSTREAM_695_FIX_VERIFICATION.md).
+
 ## Verified Real-World C/C++ Integrations (Zero Upstream Patches)
 
 | Target System | Domain | Adapter Seam | Verified Result (CI-Gated: Linux GCC, ASan+UBSan, Windows MSVC `/W4 /WX`) | Case Study |
 | --- | --- | --- | --- | --- |
-| [`eBay/NuRaft`](https://github.com/eBay/NuRaft) (`063bb93e`) | Distributed Raft consensus | `global_mgr` + timers + UDP RPC + `VirtualDisk` log/snapshot store + `LinearizabilityChecker` | Reproduces `RaftStateMachineSafety` conflict (Seed 10, `ddmin 23 -> 18`, related to [ClickHouse #134150](https://github.com/ClickHouse/ClickHouse/issues/134150)); uncovered PR #657 `RECEIVING_SNAPSHOT` fatal exit (`N8`/`N16`, verified in zero-DetLoom `FakeNetwork` **and real `127.0.0.1` Asio TCP sockets**, reported in [`eBay/NuRaft#695`](https://github.com/eBay/NuRaft/issues/695)); `--mode transfer-chaos` proves open [`eBay/NuRaft#553`](https://github.com/eBay/NuRaft/issues/553) escalates to silent split-brain commit (`ddmin 12 -> 2`, default `max_append_size=100`); 100/100 Jepsen-style linearizability seeds passing (9,258 concurrent ops) + `stale-read` shrunk `10 -> 1`; 180/180 dynamic membership-chaos seeds passing. | [`CASE_STUDY_NURAFT.md`](docs/CASE_STUDY_NURAFT.md) |
+| [`eBay/NuRaft`](https://github.com/eBay/NuRaft) (`063bb93e`) | Distributed Raft consensus | `global_mgr` + timers + UDP RPC + `VirtualDisk` log/snapshot store + `LinearizabilityChecker` | Reproduces `RaftStateMachineSafety` conflict (Seed 10, `ddmin 23 -> 18`, related to [ClickHouse #134150](https://github.com/ClickHouse/ClickHouse/issues/134150)); uncovered PR #657 `RECEIVING_SNAPSHOT` fatal exit (`N8`/`N16`, verified in zero-DetLoom `FakeNetwork` **and real `127.0.0.1` Asio TCP sockets**, reported in [`eBay/NuRaft#695`](https://github.com/eBay/NuRaft/issues/695); a community contributor independently confirmed both exits and proposed an alternative use-site clamp patch (2026-12-27), which DetLoom independently verified on our native repros and DST campaigns (not merged upstream)); `--mode transfer-chaos` proves open [`eBay/NuRaft#553`](https://github.com/eBay/NuRaft/issues/553) escalates to silent split-brain commit (`ddmin 12 -> 2`, default `max_append_size=100`); 100/100 Jepsen-style linearizability seeds passing (9,258 concurrent ops) + `stale-read` shrunk `10 -> 1`; 180/180 dynamic membership-chaos seeds passing. | [`CASE_STUDY_NURAFT.md`](docs/CASE_STUDY_NURAFT.md) |
 | [`google/leveldb 1.23`](https://github.com/google/leveldb) (`99b3c03b`) | LSM-Tree storage engine | `leveldb::EnvWrapper` (`DiskEnv`) over `VirtualDisk` | 200/200 crash-fuzz seeds (2,268 crashes, 1,222 compactions, 486 `op_seq` cuts, 562 torn WALs) + 100/100 `GetSnapshot()` MVCC + `CompactRange` seeds (530 snapshots, 1,575 isolation checks, 545 crashes); surfaced & fixed a `VirtualDisk` POSIX atomic-rename crash bug; `missing-wal-sync` & `missing-dir-sync` `ddmin` controls. | [`CASE_STUDY_LEVELDB.md`](docs/CASE_STUDY_LEVELDB.md) |
 | [`SQLite 3.49.1`](https://www.sqlite.org/2025/sqlite-amalgamation-3490100.zip) (SHA-256 verified) | B-Tree relational SQL (`DELETE`, `WAL`, 3-conn MVCC, `pragma-chaos`) | Single-threaded `sqlite3_vfs` v2 + `UNIXFILE_DIRSYNC` + per-handle WAL SHM locks over `VirtualDisk` | 200/200 single-conn seeds (4,891 txns, 4,118 crashes, 230 nested double crashes, 881 `ENOSPC` aborts) + 100/100 3-conn WAL MVCC seeds + 100/100 `pragma-chaos` seeds (601 runtime journal switches, 704 `SAVEPOINT`s); **uncovered an unfixed upstream SQLite `OP_Checkpoint` + `PRAGMA table_list` transaction-leak bug** (`SQLITE_LOCKED` & single-DB self-block `busy=1`), reproduced standalone with zero DetLoom on both **SQLite 3.49.1 and latest SQLite 3.55.0 (`2026-12-07 c63252be`)** ([`native_wal_checkpoint_repro.cpp`](showcase/sqlite/native_wal_checkpoint_repro.cpp)). | [`CASE_STUDY_SQLITE.md`](docs/CASE_STUDY_SQLITE.md) |
 
@@ -18,7 +20,7 @@
 
 ## Real-World Integration Case: Unmodified `eBay/NuRaft` Consensus Core
 
-[`showcase/nuraft/`](showcase/nuraft/) integrates the unmodified consensus core of [`eBay/NuRaft`](https://github.com/eBay/NuRaft) pinned to full commit `063bb93e5d56200e75209c7651de39e44bfc2694` (fetched verbatim by CMake `FetchContent` with zero source patches) via a self-contained deterministic adapter (~970 LOC in `nuraft_detloom_adapter.hpp` plus a ~490 LOC CLI runner).
+[`showcase/nuraft/`](showcase/nuraft/) integrates the unmodified consensus core of [`eBay/NuRaft`](https://github.com/eBay/NuRaft) pinned to full commit `063bb93e5d56200e75209c7651de39e44bfc2694` (fetched verbatim by CMake `FetchContent` with zero source patches) via a self-contained deterministic adapter (~1,600 LOC in `nuraft_detloom_adapter.hpp` plus a ~1,100 LOC CLI runner).
 
 Under shifting quorum partitions (`FaultAction::PartitionGroup`), host pauses, and crashes on a 5-node cluster (`max_append_size=1`), the harness deterministically observes and replays a `RaftStateMachineSafety` invariant conflict on **Seed 10** and shrinks the fault schedule with `ddmin`:
 
@@ -110,7 +112,7 @@ For an offline build, add `-DDETLOOM_LEVELDB_SOURCE_DIR=/absolute/path/to/leveld
 
 ## SQLite 3 VFS Crash Consistency (`DELETE` & `WAL` Modes)
 
-The optional [SQLite 3 showcase](showcase/sqlite/) runs the unmodified [SQLite 3.49.1 amalgamation](https://www.sqlite.org/2025/sqlite-amalgamation-3490100.zip) (SHA-256 verified verbatim by CMake `FetchContent`) over `detloom::VirtualDisk` via a ~395 LOC single-threaded `sqlite3_vfs` (`sqlite_vfs.hpp`). Enable and test with:
+The optional [SQLite 3 showcase](showcase/sqlite/) runs the unmodified [SQLite 3.49.1 amalgamation](https://www.sqlite.org/2025/sqlite-amalgamation-3490100.zip) (SHA-256 verified verbatim by CMake `FetchContent`) over `detloom::VirtualDisk` via a ~500 LOC single-threaded `sqlite3_vfs` (`sqlite_vfs.hpp`). Enable and test with:
 
 ```bash
 cmake -S . -B build-sqlite -DCMAKE_BUILD_TYPE=Release -DDETLOOM_BUILD_SQLITE_SHOWCASE=ON
@@ -135,7 +137,8 @@ Existing C++ systems (`NuRaft`, `LevelDB`, `RocksDB`, `SQLite` VFS) typically ex
 - **Timers & Background Workers** → `Scheduler::schedule_host_after(host, delay, cb)` + `cancel_event(id)` (honors `pause_host`/`resume_host` gray failures and `crash`/`restart`).
 - **Synchronous Storage Interfaces** (`log_store`, `Env`, `VFS`) → liveness-guarded `HostDisk::write_file_sync` / `pwrite_sync` / `append_sync` / `fsync_sync` / `rename_file_sync` / `read_file_sync` backed by DetLoom's crash-consistent `VirtualDisk` (page cache, crash rollback, torn writes, `crash_reorder_rate`).
 - **Network & RPC** → `UdpSocket` / `TcpStream` / `rpc::send_rpc` with partitions, one-way cuts, heavy-tail `LatencyDistribution`, reordering, and automatic SVG trace arrows.
-- **Quorum Chaos & Shrinking** → `FaultAction::PartitionGroup` + `shrink_fault_schedule` / generic `detloom::ddmin_shrink<T>` shrinks multi-node fault schedules or custom workloads down to minimal 1-minimal reproducers.
+- **Quorum Chaos & Shrinking** → `FaultAction::PartitionGroup` + `shrink_fault_schedule` / generic `detloom::ddmin_shrink<T>` shrinks multi-node fault schedules or custom workloads down to minimal 1-minimal reproducers; `FaultSchedule::to_json` / `from_json` + `save_fault_schedule` / `load_fault_schedule` persist and replay shrunk schedules as portable regression artifacts.
+- **Code-Internal Fault Points** → `sim.set_failpoint("name", FailpointConfig{...})` + `DETLOOM_FAILPOINT("name")` inject named, bounded, deterministic failpoints inside SUT error/retry/recovery branches (independent seed-derived RNG stream, coverage milestone `failpoint:<name>`).
 - **Single Umbrella Header** → `#include "detloom/detloom.hpp"`.
 
 Read the step-by-step adoption patterns, determinism traps, and storage checklists in [**`docs/INTEGRATION_GUIDE.md`**](docs/INTEGRATION_GUIDE.md).
@@ -150,7 +153,8 @@ Read the step-by-step adoption patterns, determinism traps, and storage checklis
 | **PRNG & Tail Latency** (`rng.hpp`) | SplitMix64 + Xoshiro256\*\* with `Rng::fork(tag)` and libm-free integer `LatencyDistribution` (identical across GCC, Clang, AppleClang, and MSVC). |
 | **Virtual Network & RPC** (`network.hpp`, `tcp.hpp`, `rpc.hpp`) | Per-directed-link FIFO bandwidth queueing, UDP (drop/dup/reorder/partition), TCP (backpressure, half-close, crash `RST`), and length-prefixed `rpc::send_rpc` / `rpc::recv_rpc`. |
 | **Crash-Consistent Disk** (`disk.hpp`) | Per-host persistent `VirtualDisk` surviving `crash()`/`restart()` with async **and** liveness-guarded `*_sync` APIs, page cache, `fsync`, paired POSIX `atomic_rename` crash semantics, dirty-extent torn writes, `crash_reorder_rate`, `bit_rot_rate`, `IoError`, and `NoSpace`. |
-| **Oracles, Chaos & Shrinking** (`linearizability.hpp`, `chaos.hpp`, `profiles.hpp`, `sim.hpp`) | Per-key KV `LinearizabilityChecker` (`Put`/`Get`/`Cas`), `FaultSchedule` with `PartitionGroup`, generic `ddmin_shrink<T>` + `shrink_fault_schedule`, Swarm profiles, multi-core `run_campaign`, and `mark_reached`/`expect_sometimes` coverage assertions. |
+| **Oracles, Chaos & Shrinking** (`linearizability.hpp`, `chaos.hpp`, `profiles.hpp`, `sim.hpp`) | Per-key KV `LinearizabilityChecker` (`Put`/`Get`/`Cas`), `FaultSchedule` with `PartitionGroup`, JSON persistence (`to_json`/`from_json`/`save_fault_schedule`/`load_fault_schedule`), generic `ddmin_shrink<T>` + `shrink_fault_schedule`, Swarm profiles, multi-core `run_campaign`, and `mark_reached`/`expect_sometimes` coverage assertions. |
+| **Failpoints / Buggify** (`failpoint.hpp`) | Deterministic code-internal named fault points on an independent seed-derived RNG stream: per-`Sim` registry (`enabled`/`probability`/`max_fires`), `shared_ptr`-backed per-thread binding stack (safe across sequential/LIFO/non-LIFO/cross-thread destruction), `DETLOOM_FAILPOINT(name)` macro, automatic coverage milestones `failpoint:<name>`. |
 | **Tracing & Diff Tools** (`trace.hpp`, `tools/`) | Streaming 64-bit FNV-1a execution fingerprint, JSONL export, offline interactive SVG viewer (`tools/render_trace.py`), and first-divergence diff (`tools/trace_diff.py`). |
 
 ---
@@ -188,6 +192,7 @@ target_link_libraries(my_tests PRIVATE detloom::detloom)
 ./build/replicated_kv_demo --seeds 40 --inject-missing-fsync --trace-out wal_fail.jsonl
 ./build/linearizability_kv_demo --seeds 40 --inject-stale-read --trace-out lin_fail.jsonl
 ./build/io_adapter_demo
+./build/failpoint_demo
 
 python3 tools/render_trace.py wal_fail.jsonl -o wal_fail.html
 python3 tools/trace_diff.py trace_a.jsonl trace_b.jsonl --context 3

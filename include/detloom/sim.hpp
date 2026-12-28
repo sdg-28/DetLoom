@@ -4,6 +4,7 @@
 
 #include "detloom/chaos.hpp"
 #include "detloom/disk.hpp"
+#include "detloom/failpoint.hpp"
 #include "detloom/network.hpp"
 #include "detloom/rng.hpp"
 #include "detloom/scheduler.hpp"
@@ -112,6 +113,7 @@ using HostFactory = std::function<Task(HostContext&)>;
 class Sim {
 public:
     explicit Sim(uint64_t seed = 1, bool record_trace_events = true);
+    ~Sim();
     Sim(const Sim&) = delete;
     Sim& operator=(const Sim&) = delete;
     Sim(Sim&&) = delete;
@@ -166,6 +168,15 @@ public:
     }
     void heal(const std::string& a, const std::string& b) { network_.heal(a, b); }
     void heal_all() { network_.heal_all(); }
+
+    // Named code-internal failpoints (BUGGIFY / fail-point style). The registry holds
+    // per-Sim state; sampling uses an independent seed-derived RNG stream that never
+    // touches root_rng().
+    FailpointRegistry& failpoints() noexcept { return failpoints_; }
+    void set_failpoint(std::string_view name, FailpointConfig cfg) {
+        failpoints_.configure(name, cfg);
+    }
+    void clear_failpoints() { failpoints_.clear(); }
 
     // Schedule an external chaos/control action at a specific virtual time offset.
     void schedule_after(Duration delay, std::function<void()> fn) {
@@ -239,6 +250,8 @@ private:
     Rng root_rng_;
     Rng net_rng_;
     Rng tcp_rng_;
+    Rng failpoint_rng_;
+    FailpointRegistry failpoints_;
     Scheduler scheduler_;
     TraceLog trace_;
     Network network_;
@@ -254,6 +267,9 @@ private:
     std::optional<std::string> inconclusive_;
     std::map<std::string, uint64_t> coverage_counts_;
     std::set<std::string> expected_sometimes_;
+    std::shared_ptr<failpoint_detail::BindingState> failpoint_binding_;
+
+    static void failpoint_mark_reached(void* handle, std::string_view event);
 };
 
 // Multi-seed deterministic fuzzing campaign runner with built-in determinism self-check.

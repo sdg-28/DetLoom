@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -59,6 +60,19 @@ struct FaultEvent {
     std::string describe() const;
 };
 
+// Deterministic JSON persistence schema (version 1):
+// {
+//   "version": 1,
+//   "events": [
+//     { "at_ns":   <non-negative integer, nanoseconds>,
+//       "action":  "<FaultAction name matching to_string(FaultAction)>",
+//       "target_a": "<string>",
+//       "target_b": "<string>",
+//       "param":   <int64 integer, may be negative> }
+//   ]
+// }
+// Field order in the serialized output is fixed; the parser accepts any field
+// order but rejects unknown fields, duplicates, and type mismatches.
 struct FaultSchedule {
     std::vector<FaultEvent> events;
 
@@ -67,7 +81,30 @@ struct FaultSchedule {
     std::string summary() const;
     bool empty() const noexcept { return events.empty(); }
     size_t size() const noexcept { return events.size(); }
+
+    // Serializes this schedule to deterministic, locale-independent JSON (fixed
+    // 2-space indentation, trailing newline, UTF-8 strings with proper escaping).
+    std::string to_json() const;
+
+    // Strictly parses a schedule from JSON. Returns nullopt and fills `error`
+    // (when non-null) with a readable message on any malformed, truncated,
+    // trailing-garbage, unknown/missing-field, type-mismatched, out-of-range,
+    // wrong-version, or illegal-escaped input. The parser itself does not throw
+    // on such input; the only exception it may propagate is std::bad_alloc
+    // when memory allocation fails.
+    static std::optional<FaultSchedule> from_json(std::string_view json,
+                                                  std::string* error = nullptr);
 };
+
+// Writes the schedule to `path` as deterministic JSON. Returns false and fills
+// `error` when the file cannot be opened or written.
+bool save_fault_schedule(const std::string& path, const FaultSchedule& schedule,
+                         std::string* error = nullptr);
+
+// Reads a schedule from `path`. Returns nullopt and fills `error` when the file
+// cannot be opened/read or its contents fail FaultSchedule::from_json.
+std::optional<FaultSchedule> load_fault_schedule(const std::string& path,
+                                                  std::string* error = nullptr);
 
 struct ChaosConfig {
     Duration start_after = Duration::milliseconds(50);

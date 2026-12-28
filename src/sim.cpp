@@ -11,6 +11,11 @@
 
 namespace detloom {
 
+// Single definition of the per-thread failpoint binding stack (declared in failpoint.hpp).
+namespace failpoint_detail {
+thread_local std::vector<std::shared_ptr<BindingState>> g_tl_stack;
+} // namespace failpoint_detail
+
 // ========================== UdpSocket ==========================
 
 bool UdpSocket::RecvAwaiter::await_ready() noexcept {
@@ -406,12 +411,46 @@ Sim::Sim(uint64_t seed, bool record_trace_events)
       root_rng_(seed),
       net_rng_(root_rng_.fork("network")),
       tcp_rng_(root_rng_.fork("tcp")),
+      failpoint_rng_(root_rng_.fork("failpoint")),
       trace_(record_trace_events),
       network_(scheduler_, net_rng_, trace_),
       tcp_(scheduler_, network_, tcp_rng_, trace_) {
+    // Publish this Sim's failpoint registry/RNG as the active binding on the current
+    // thread. The binding state is heap-owned by shared_ptr and pushed onto this
+    // thread's stack; the `alive` flag is the liveness gate read by the free helpers.
+    failpoint_binding_ = std::make_shared<failpoint_detail::BindingState>();
+    failpoint_binding_->registry = &failpoints_;
+    failpoint_binding_->rng = &failpoint_rng_;
+    failpoint_binding_->sim_handle = this;
+    failpoint_binding_->mark_reached = &Sim::failpoint_mark_reached;
+    failpoint_binding_->alive = true;
+    failpoint_detail::g_tl_stack.push_back(failpoint_binding_);
+
     network_.set_on_heal([this]() { tcp_.on_network_heal(); });
     trace_.record(TimePoint::epoch(), TraceKind::SimStart, "sim", {},
                   "seed=" + std::to_string(seed));
+}
+
+Sim::~Sim() {
+    // Retract the liveness gate first: helpers on this state now treat it as inactive
+    // without dereferencing the Sim-owned raw pointers.
+    failpoint_binding_->alive = false;
+
+    // Remove this entry from the current thread's stack wherever it sits (LIFO or
+    // non-LIFO). If the Sim was destructed on another thread, this thread's stack does
+    // not contain the entry; the original thread's stack keeps a shared_ptr to the
+    // inactive state, which is reclaimed when that thread exits.
+    auto& stack = failpoint_detail::g_tl_stack;
+    for (auto it = stack.begin(); it != stack.end(); ++it) {
+        if (*it == failpoint_binding_) {
+            stack.erase(it);
+            break;
+        }
+    }
+}
+
+void Sim::failpoint_mark_reached(void* handle, std::string_view event) {
+    static_cast<Sim*>(handle)->mark_reached(event);
 }
 
 void Sim::register_host(const std::string& name, HostFactory factory, ClockModel initial_clock) {

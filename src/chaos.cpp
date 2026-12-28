@@ -1,11 +1,16 @@
 #include "detloom/chaos.hpp"
 #include "detloom/sim.hpp"
+#include "detloom/trace.hpp"
 
 #include <algorithm>
+#include <cctype>
+#include <charconv>
 #include <cstddef>
+#include <fstream>
 #include <iomanip>
 #include <locale>
 #include <sstream>
+#include <string_view>
 
 namespace detloom {
 
@@ -46,6 +51,308 @@ std::string join_csv(const std::vector<std::string>& items, size_t begin, size_t
     }
     return out;
 }
+
+constexpr int64_t kJsonSchemaVersion = 1;
+
+bool action_from_name(std::string_view name, FaultAction& out) {
+    static const std::pair<std::string_view, FaultAction> kNames[] = {
+        {"crash_host", FaultAction::CrashHost},
+        {"restart_host", FaultAction::RestartHost},
+        {"partition", FaultAction::Partition},
+        {"partition_oneway", FaultAction::PartitionOneway},
+        {"heal", FaultAction::Heal},
+        {"heal_all", FaultAction::HealAll},
+        {"clock_jump", FaultAction::ClockJump},
+        {"set_clock_drift", FaultAction::SetClockDrift},
+        {"pause_host", FaultAction::PauseHost},
+        {"partition_group", FaultAction::PartitionGroup},
+    };
+    for (const auto& entry : kNames) {
+        if (entry.first == name) {
+            out = entry.second;
+            return true;
+        }
+    }
+    return false;
+}
+
+void append_utf8(std::string& out, uint32_t cp) {
+    if (cp < 0x80U) {
+        out.push_back(static_cast<char>(cp));
+    } else if (cp < 0x800U) {
+        out.push_back(static_cast<char>(0xC0U | (cp >> 6)));
+        out.push_back(static_cast<char>(0x80U | (cp & 0x3FU)));
+    } else if (cp < 0x10000U) {
+        out.push_back(static_cast<char>(0xE0U | (cp >> 12)));
+        out.push_back(static_cast<char>(0x80U | ((cp >> 6) & 0x3FU)));
+        out.push_back(static_cast<char>(0x80U | (cp & 0x3FU)));
+    } else {
+        out.push_back(static_cast<char>(0xF0U | (cp >> 18)));
+        out.push_back(static_cast<char>(0x80U | ((cp >> 12) & 0x3FU)));
+        out.push_back(static_cast<char>(0x80U | ((cp >> 6) & 0x3FU)));
+        out.push_back(static_cast<char>(0x80U | (cp & 0x3FU)));
+    }
+}
+
+// Strict, schema-fixed JSON reader for FaultSchedule artifacts. No generic
+// recursion: the document depth is bounded by schedule -> event object.
+class ScheduleJsonParser {
+public:
+    ScheduleJsonParser(std::string_view input, std::string* error) : s_(input), error_(error) {}
+
+    bool parse(FaultSchedule& out) {
+        skip_ws();
+        if (!expect('{')) return false;
+        skip_ws();
+        bool seen_version = false;
+        bool seen_events = false;
+        if (!peek('}')) {
+            while (true) {
+                std::string key;
+                if (!parse_string(key)) return false;
+                skip_ws();
+                if (!expect(':')) return false;
+                skip_ws();
+                if (key == "version") {
+                    if (seen_version) return fail("duplicate field \"version\"");
+                    int64_t v = 0;
+                    if (!parse_i64(v)) return false;
+                    if (v != kJsonSchemaVersion) {
+                        return fail("unsupported schedule version " + std::to_string(v));
+                    }
+                    seen_version = true;
+                } else if (key == "events") {
+                    if (seen_events) return fail("duplicate field \"events\"");
+                    if (!expect('[')) return false;
+                    skip_ws();
+                    if (!peek(']')) {
+                        while (true) {
+                            FaultEvent ev;
+                            if (!parse_event(ev)) return false;
+                            out.events.push_back(std::move(ev));
+                            skip_ws();
+                            if (peek(',')) {
+                                ++pos_;
+                                skip_ws();
+                                continue;
+                            }
+                            break;
+                        }
+                    }
+                    if (!expect(']')) return false;
+                    seen_events = true;
+                } else {
+                    return fail("unknown top-level field \"" + key + "\"");
+                }
+                skip_ws();
+                if (peek(',')) {
+                    ++pos_;
+                    skip_ws();
+                    continue;
+                }
+                break;
+            }
+        }
+        if (!expect('}')) return false;
+        skip_ws();
+        if (pos_ != s_.size()) return fail("trailing data after schedule object");
+        if (!seen_version) return fail("missing required field \"version\"");
+        if (!seen_events) return fail("missing required field \"events\"");
+        return true;
+    }
+
+private:
+    std::string_view s_;
+    std::string* error_;
+    size_t pos_ = 0;
+
+    bool fail(std::string msg) {
+        if (error_) *error_ = std::move(msg);
+        return false;
+    }
+
+    void skip_ws() {
+        while (pos_ < s_.size()) {
+            const char c = s_[pos_];
+            if (c == ' ' || c == '\t' || c == '\r' || c == '\n') ++pos_;
+            else break;
+        }
+    }
+
+    bool peek(char c) const { return pos_ < s_.size() && s_[pos_] == c; }
+
+    bool expect(char c) {
+        if (pos_ >= s_.size() || s_[pos_] != c) {
+            return fail(std::string("expected '") + c + "'");
+        }
+        ++pos_;
+        return true;
+    }
+
+    bool parse_event(FaultEvent& ev) {
+        if (!expect('{')) return false;
+        skip_ws();
+        bool seen_at = false;
+        bool seen_action = false;
+        bool seen_a = false;
+        bool seen_b = false;
+        bool seen_param = false;
+        if (!peek('}')) {
+            while (true) {
+                std::string key;
+                if (!parse_string(key)) return false;
+                skip_ws();
+                if (!expect(':')) return false;
+                skip_ws();
+                if (key == "at_ns") {
+                    if (seen_at) return fail("duplicate field \"at_ns\"");
+                    int64_t v = 0;
+                    if (!parse_i64(v)) return false;
+                    if (v < 0) return fail("at_ns must be non-negative");
+                    ev.at = TimePoint{v};
+                    seen_at = true;
+                } else if (key == "action") {
+                    if (seen_action) return fail("duplicate field \"action\"");
+                    std::string v;
+                    if (!parse_string(v)) return false;
+                    if (!action_from_name(v, ev.action)) {
+                        return fail("unknown action \"" + v + "\"");
+                    }
+                    seen_action = true;
+                } else if (key == "target_a") {
+                    if (seen_a) return fail("duplicate field \"target_a\"");
+                    if (!parse_string(ev.target_a)) return false;
+                    seen_a = true;
+                } else if (key == "target_b") {
+                    if (seen_b) return fail("duplicate field \"target_b\"");
+                    if (!parse_string(ev.target_b)) return false;
+                    seen_b = true;
+                } else if (key == "param") {
+                    if (seen_param) return fail("duplicate field \"param\"");
+                    if (!parse_i64(ev.param)) return false;
+                    seen_param = true;
+                } else {
+                    return fail("unknown event field \"" + key + "\"");
+                }
+                skip_ws();
+                if (peek(',')) {
+                    ++pos_;
+                    skip_ws();
+                    continue;
+                }
+                break;
+            }
+        }
+        if (!expect('}')) return false;
+        if (!seen_at) return fail("missing required field \"at_ns\"");
+        if (!seen_action) return fail("missing required field \"action\"");
+        if (!seen_a) return fail("missing required field \"target_a\"");
+        if (!seen_b) return fail("missing required field \"target_b\"");
+        if (!seen_param) return fail("missing required field \"param\"");
+        return true;
+    }
+
+    bool parse_i64(int64_t& out) {
+        const size_t start = pos_;
+        if (pos_ < s_.size() && s_[pos_] == '-') {
+            ++pos_;
+        } else if (pos_ < s_.size() && s_[pos_] == '+') {
+            return fail("'+' sign is not allowed in JSON integers");
+        }
+        if (pos_ >= s_.size() || !std::isdigit(static_cast<unsigned char>(s_[pos_]))) {
+            return fail("expected integer");
+        }
+        if (s_[pos_] == '0') {
+            ++pos_;
+            if (pos_ < s_.size() && std::isdigit(static_cast<unsigned char>(s_[pos_]))) {
+                return fail("leading zero is not allowed in JSON integers");
+            }
+        } else {
+            while (pos_ < s_.size() && std::isdigit(static_cast<unsigned char>(s_[pos_]))) ++pos_;
+        }
+        if (pos_ < s_.size() && (s_[pos_] == '.' || s_[pos_] == 'e' || s_[pos_] == 'E')) {
+            return fail("fractional or exponent numbers are not accepted");
+        }
+        int64_t val = 0;
+        const std::from_chars_result res =
+            std::from_chars(s_.data() + start, s_.data() + pos_, val);
+        if (res.ec != std::errc() || res.ptr != s_.data() + pos_) {
+            return fail("integer is outside int64 range");
+        }
+        out = val;
+        return true;
+    }
+
+    bool parse_string(std::string& out) {
+        if (!expect('"')) return false;
+        out.clear();
+        while (true) {
+            if (pos_ >= s_.size()) return fail("unterminated string");
+            const char c = s_[pos_];
+            if (c == '"') {
+                ++pos_;
+                return true;
+            }
+            if (c == '\\') {
+                ++pos_;
+                if (pos_ >= s_.size()) return fail("truncated escape sequence");
+                const char e = s_[pos_++];
+                switch (e) {
+                    case '"': out.push_back('"'); break;
+                    case '\\': out.push_back('\\'); break;
+                    case '/': out.push_back('/'); break;
+                    case 'b': out.push_back('\b'); break;
+                    case 'f': out.push_back('\f'); break;
+                    case 'n': out.push_back('\n'); break;
+                    case 'r': out.push_back('\r'); break;
+                    case 't': out.push_back('\t'); break;
+                    case 'u': {
+                        uint32_t cp = 0;
+                        if (!parse_hex4(cp)) return fail("invalid \\uXXXX escape");
+                        if (cp >= 0xD800U && cp <= 0xDBFFU) {
+                            if (pos_ + 2 > s_.size() || s_[pos_] != '\\' || s_[pos_ + 1] != 'u') {
+                                return fail("unpaired UTF-16 lead surrogate");
+                            }
+                            pos_ += 2;
+                            uint32_t trail = 0;
+                            if (!parse_hex4(trail)) return fail("invalid trail surrogate escape");
+                            if (trail < 0xDC00U || trail > 0xDFFFU) {
+                                return fail("invalid UTF-16 trail surrogate");
+                            }
+                            cp = 0x10000U + ((cp - 0xD800U) << 10) + (trail - 0xDC00U);
+                        } else if (cp >= 0xDC00U && cp <= 0xDFFFU) {
+                            return fail("unpaired UTF-16 trail surrogate");
+                        }
+                        append_utf8(out, cp);
+                        break;
+                    }
+                    default:
+                        return fail(std::string("invalid escape '\\") + e + "'");
+                }
+            } else if (static_cast<unsigned char>(c) < 0x20U) {
+                return fail("raw control character is not allowed in strings");
+            } else {
+                out.push_back(c);
+                ++pos_;
+            }
+        }
+    }
+
+    bool parse_hex4(uint32_t& cp) {
+        if (pos_ + 4 > s_.size()) return false;
+        cp = 0;
+        for (int i = 0; i < 4; ++i) {
+            const char c = s_[pos_++];
+            int d = 0;
+            if (c >= '0' && c <= '9') d = c - '0';
+            else if (c >= 'a' && c <= 'f') d = c - 'a' + 10;
+            else if (c >= 'A' && c <= 'F') d = c - 'A' + 10;
+            else return false;
+            cp = (cp << 4) | static_cast<uint32_t>(d);
+        }
+        return true;
+    }
+};
 
 } // namespace
 
@@ -146,6 +453,75 @@ std::string FaultSchedule::summary() const {
         oss << "  [" << i << "] " << events[i].describe();
     }
     return oss.str();
+}
+
+std::string FaultSchedule::to_json() const {
+    std::string out;
+    out += "{\n";
+    out += "  \"version\": 1,\n";
+    out += "  \"events\": [";
+    if (events.empty()) {
+        out += "]\n";
+    } else {
+        out += "\n";
+        for (size_t i = 0; i < events.size(); ++i) {
+            const FaultEvent& ev = events[i];
+            out += "    {\n";
+            out += "      \"at_ns\": " + std::to_string(ev.at.ns) + ",\n";
+            out += "      \"action\": \"" + std::string(to_string(ev.action)) + "\",\n";
+            out += "      \"target_a\": \"" + TraceLog::escape_json(ev.target_a) + "\",\n";
+            out += "      \"target_b\": \"" + TraceLog::escape_json(ev.target_b) + "\",\n";
+            out += "      \"param\": " + std::to_string(ev.param) + "\n";
+            out += "    }";
+            if (i + 1 < events.size()) out += ",";
+            out += "\n";
+        }
+        out += "  ]\n";
+    }
+    out += "}\n";
+    return out;
+}
+
+// Does not throw on malformed input; the only possible propagated exception is
+// std::bad_alloc from a failed memory allocation.
+std::optional<FaultSchedule> FaultSchedule::from_json(std::string_view json,
+                                                      std::string* error) {
+    ScheduleJsonParser parser(json, error);
+    FaultSchedule sched;
+    if (!parser.parse(sched)) return std::nullopt;
+    return sched;
+}
+
+bool save_fault_schedule(const std::string& path, const FaultSchedule& schedule,
+                         std::string* error) {
+    std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
+    if (!ofs) {
+        if (error) *error = "cannot open file for write: " + path;
+        return false;
+    }
+    ofs << schedule.to_json();
+    ofs.close();
+    if (!ofs.good()) {
+        if (error) *error = "write failed: " + path;
+        return false;
+    }
+    return true;
+}
+
+std::optional<FaultSchedule> load_fault_schedule(const std::string& path,
+                                                 std::string* error) {
+    std::ifstream ifs(path, std::ios::binary);
+    if (!ifs) {
+        if (error) *error = "cannot open file for read: " + path;
+        return std::nullopt;
+    }
+    std::ostringstream ss;
+    ss << ifs.rdbuf();
+    if (ifs.bad()) {
+        if (error) *error = "read failed: " + path;
+        return std::nullopt;
+    }
+    return FaultSchedule::from_json(ss.str(), error);
 }
 
 FaultSchedule generate_fault_schedule(Rng& rng, const std::vector<std::string>& hosts,

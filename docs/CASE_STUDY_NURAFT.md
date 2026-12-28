@@ -13,7 +13,7 @@ To keep claims strictly aligned with verifiable evidence, this case study separa
 | Unmodified `eBay/NuRaft` core at pinned commit `063bb93e5d56200e75209c7651de39e44bfc2694` (current upstream `master` HEAD) is compiled verbatim | **Verified** (`showcase/nuraft/CMakeLists.txt`, `GIT_SHALLOW FALSE`, 0 upstream files edited) |
 | Under `--mode chaos`, a `RaftStateMachineSafety` conflict is consistently observed and replayed (consistent with [ClickHouse#134150](https://github.com/ClickHouse/ClickHouse/issues/134150)) | **Verified** (Seed 10, `log_idx=217`, fingerprint `0x2c1cd5137c909e7d`, `[REPLAY MATCH]`, plus `ddmin` shrink & CI regression) |
 | Under `--mode snapshot-chaos`, a fatal Leader crash (`NuRaftFatalExit: N8_peer_last_log_idx_too_large`) is observed, shrunk to 4 partition/heal events, **and independently reproduced without DetLoom** on `eBay/NuRaft`'s native `FakeNetwork` (`N8` + companion `N16_snapshot_for_peer_not_found`) | **Verified** (DetLoom Seed 2, `3065.80 ms`, fingerprint `0x172ac283ea1e68d9`, `ddmin 13 -> 4` events; native `FakeNetwork` repro triggers both `N8` at `handle_append_entries.cxx:498` and `N16` at `handle_snapshot_sync.cxx:121`) |
-| Upstream maintainer review / fix merge for the `RECEIVING_SNAPSHOT` `N8`/`N16` defects | **Reported** ([`eBay/NuRaft#695`](https://github.com/eBay/NuRaft/issues/695), traced to [PR #657](https://github.com/eBay/NuRaft/pull/657) `18aa1fb2`; pending upstream maintainer confirmation and real Asio TCP end-to-end verification) |
+| Upstream review / fix for the `RECEIVING_SNAPSHOT` `N8`/`N16` defects | **Issue independently confirmed by a community contributor; alternative patch verified by DetLoom on our native repro and DST campaigns (NOT merged upstream)** ([`eBay/NuRaft#695`](https://github.com/eBay/NuRaft/issues/695), traced to [PR #657](https://github.com/eBay/NuRaft/pull/657) `18aa1fb2`; [comment 8132664832](https://github.com/eBay/NuRaft/issues/695#issuecomment-8132664832) by `budspencersp`, 2026-12-27; as of 2026-12-28 master HEAD is still `063bb93e`, no linked PR/commit — see [UPSTREAM_695_FIX_VERIFICATION.md](UPSTREAM_695_FIX_VERIFICATION.md); real Asio TCP end-to-end still not re-verified against the patch) |
 
 [ClickHouse/ClickHouse#134150](https://github.com/ClickHouse/ClickHouse/issues/134150) reports related Keeper/NuRaft commitment and cross-term replication tracking problems. Whether the same mechanism explains Seed 10 remains open.
 
@@ -31,7 +31,7 @@ The simulator wraps each state file and the entire log in a length and FNV-1a ch
 
 ## 2. Integrating a Non-Coroutine C++ Library into DetLoom
 
-The self-contained adapter lives in [`showcase/nuraft/nuraft_detloom_adapter.hpp`](../showcase/nuraft/nuraft_detloom_adapter.hpp) (~970 LOC) with the CLI driver in [`showcase/nuraft/nuraft_dst_showcase.cpp`](../showcase/nuraft/nuraft_dst_showcase.cpp) (~490 LOC). It compiles NuRaft's 24 pure-C++ consensus `.cxx` files without Boost, Asio, OpenSSL, or Zlib:
+The self-contained adapter lives in [`showcase/nuraft/nuraft_detloom_adapter.hpp`](../showcase/nuraft/nuraft_detloom_adapter.hpp) (~1,600 LOC) with the CLI driver in [`showcase/nuraft/nuraft_dst_showcase.cpp`](../showcase/nuraft/nuraft_dst_showcase.cpp) (~1,100 LOC). It compiles NuRaft's 24 pure-C++ consensus `.cxx` files without Boost, Asio, OpenSSL, or Zlib:
 
 | NuRaft Interface | DetLoom Primitive | Notes |
 | --- | --- | --- |
@@ -172,7 +172,7 @@ python3 tools/render_trace.py nuraft_seed10.jsonl -o nuraft_seed10.html
    cmake --build build-nuraft --target nuraft_core --parallel
 
    # 2. Compile the standalone native reproducer directly against unmodified NuRaft
-   NURAFT=build-nuraft/_deps/nuraft-src
+   NURAFT=build-nuraft/_deps/upstream_nuraft-src
    g++ -std=c++20 -O2 \
      -I"$NURAFT/include" -I"$NURAFT/include/libnuraft" -I"$NURAFT/src" \
      -I"$NURAFT/tests" -I"$NURAFT/tests/unit" -I"$NURAFT/examples" \
@@ -191,7 +191,7 @@ python3 tools/render_trace.py nuraft_seed10.jsonl -o nuraft_seed10.html
 
    **Option B — Verify on Windows (MinGW GCC, PowerShell):**
    ```powershell
-   $nuraft = "build-nuraft\_deps\nuraft-src"
+   $nuraft = "build-nuraft\_deps\upstream_nuraft-src"
    g++ -std=c++20 -O2 `
      -I"$nuraft\include" -I"$nuraft\include\libnuraft" -I"$nuraft\src" `
      -I"$nuraft\tests" -I"$nuraft\tests\unit" -I"$nuraft\examples" `
@@ -240,6 +240,8 @@ python3 tools/render_trace.py nuraft_seed10.jsonl -o nuraft_seed10.html
        [REAL_ASIO_TCP_FATAL_EXIT] node=S3 exit_code=-16
        EXIT_CODE=-1
        ```
+
+5. **Independent verification of the community-contributor alternative fix (2026-12-28)**: A contributor alternative patch posted to [`eBay/NuRaft#695`](https://github.com/eBay/NuRaft/issues/695#issuecomment-8132664832) (`budspencersp`, 2026-12-27) clamps the peer's `next_log_idx` at the use site in `create_append_entries_req`. DetLoom's independent check reproduced both N8/N16 on the unmodified baseline and confirmed the two native cases and the DST Seed 2 / Seed 48 N8 exits no longer occur under the patch, while the unrelated Seed 10 `RaftStateMachineSafety` violation and `membership-chaos` baseline are unchanged. This proposal is **not merged upstream** and has not been maintainer-endorsed; full commands, baseline-vs-patched counts, and Not-verified items are in [UPSTREAM_695_FIX_VERIFICATION.md](UPSTREAM_695_FIX_VERIFICATION.md).
 
 ### 4.2 `RaftStateMachineSafety` Divergence in `--mode chaos` (Seed 10) & `--mode transfer-chaos` (Seed 41, `eBay/NuRaft#553`)
 
