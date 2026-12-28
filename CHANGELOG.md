@@ -2,6 +2,20 @@
 
 All notable changes to **DetLoom** are documented here.
 
+## [Unreleased] — 2026-12-28
+
+### Upstream Follow-Up — `eBay/NuRaft#699`
+- **Pull request opened:** [`eBay/NuRaft#699`](https://github.com/eBay/NuRaft/pull/699) (`sdg-28:fix-695-next-log-idx-clamp` → `eBay/NuRaft:master` at `063bb93e`), 2 commits, 4 files, +217/-0; open, not merged.
+  - `af92f4a` — clamp peer `next_log_idx` in `create_append_entries_req()` (`src/handle_append_entries.cxx` +8; author `budspencersp`).
+  - `7473381` — deterministic regression test `tests/unit/next_log_idx_clamp_test.cxx` (n8/n16 `FakeNetwork` scenarios; baseline fails `captured == -8` / `-16`, patched passes 2/2), registered in `tests/CMakeLists.txt` and `scripts/test/runtests.sh`.
+- **Expanded verification (Windows MinGW GCC 15.2 + Ubuntu 24.04 GCC 13.3.0):**
+  - Upstream NuRaft suite on Linux: `ctest` 11/11 (Release, no-Asio), `ctest` 11/11 under ASan+UBSan (RelWithDebInfo, no-Asio), and `./runtests.sh` all 17 binaries (Debug, Asio-enabled, ASan-only). New test passes 2/2 under Release/ASan/ASan+UBSan (Release and ASan repeated 3x) and fails 0/2 (`-8`/`-16`) on baseline (3x); Windows MinGW standalone test passes 2/2 patched, fails 0/2 baseline.
+  - Real Asio TCP harness on Linux (fresh compile with `-fsanitize=address,undefined` against baseline and patched NuRaft builds; `ldd`/`nm` sanitizer evidence archived): baseline leader S3 fatal exit `-8` (n8) / `-16` (n16) (runner exit 255); patched exits 0 `[SURVIVED]` with no ASan/UBSan runtime reports.
+  - DetLoom DST: Windows full matrix and Linux RelWithDebInfo ASan+UBSan retained logs. Linux logs reproduce baseline Seed 2 `39/6` (`0x172ac283ea1e68d9`), patched Seed 2 `127/22`, patched 25/25 (`3201/447`), patched 50/50 at `--max-append-size 100` (`6807/543`), and patched `chaos` Seed 10 (`0x2c1cd5137c909e7d`). Windows additionally covers baseline Seed 2/48 (`39/6`, `0x172ac283ea1e68d9`; 48 seeds 47 pass/1 fail, `0xc2cbdca9aa94da34`, `6448/517`), baseline 25-seed stop at Seed 2 (`166/20`), and baseline/patched controls unchanged (`chaos` 9 pass/1 fail Seed 10; `membership-chaos` 25/25, `2236/313`).
+  - `next_log_idx` read/write audit: patch covers `handle_append_entries.cxx:492/501`; residual unbounded join/snapshot paths (`handle_join_leave.cxx:369`, `handle_snapshot_sync.cxx:390/422`, `handle_join_leave.cxx:444-445`, `handle_append_entries.cxx:1234-1236`) and `snp == nilptr` boundary are disclosed in PR #699 and `docs/UPSTREAM_695_FIX_VERIFICATION.md`.
+- **Issue comment updated:** [comment 8137036091](https://github.com/eBay/NuRaft/issues/695#issuecomment-8137036091) rewritten with PR link, Linux/ASan/Asio/upstream-suite evidence, audit residual paths, and explicit non-coverage caveats.
+- **Docs updated:** `docs/UPSTREAM_695_FIX_VERIFICATION.md`, `docs/CASE_STUDY_NURAFT.md`, `docs/HANDOVER.md`, `README.md`.
+
 ## [1.2.0] — 2026-12-28
 
 ### Core Library Additions
@@ -17,7 +31,7 @@ All notable changes to **DetLoom** are documented here.
   - Round-trip fidelity covered for all 10 `FaultAction` kinds, `INT64_MIN`/`INT64_MAX`, empty schedules, 40+ malformed inputs, and end-to-end replay equivalence (same seed + loaded schedule ⇒ identical trace fingerprint/event count).
 
 ### Upstream Verification — `eBay/NuRaft#695`
-- **Community confirmation:** On 2026-12-27, a community contributor (`budspencersp`, `author_association: NONE`) independently confirmed both `N8`/`N16` fatal Leader exits on pinned `063bb93e`, noted that a store-site-only clamp is insufficient (`handle_install_snapshot_resp()` stores declined-snapshot indices too), and posted an alternative use-site clamp in `create_append_entries_req` — [issuecomment-8132664832](https://github.com/eBay/NuRaft/issues/695#issuecomment-8132664832).
+- **Community confirmation:** On 2026-12-27, a community contributor (`budspencersp`, not a maintainer) independently confirmed both `N8`/`N16` fatal Leader exits on pinned `063bb93e`, noted that a store-site-only clamp is insufficient (`handle_install_snapshot_resp()` stores declined-snapshot indices too), and posted an alternative use-site clamp in `create_append_entries_req` — [issuecomment-8132664832](https://github.com/eBay/NuRaft/issues/695#issuecomment-8132664832).
 - **Independent verification:** Applying that community patch to a scratch copy of pinned `063bb93e` makes both native `FakeNetwork` cases survive (`[SURVIVED]`, exit 0) and clears the DST `snapshot-chaos` failures (Seed 2; 25/25 seeds; 50/50 seeds at `--max-append-size 100`), while control runs (`chaos` Seed 10 `RaftStateMachineSafety`, fingerprint `0x2c1cd5137c909e7d`; `membership-chaos` 25/25) are bit-identical to baseline. See `docs/UPSTREAM_695_FIX_VERIFICATION.md`.
 - The proposal is committed only as a provenance record (`showcase/nuraft/patches/upstream-695-community-alt.patch`), is **not** wired into any build target, and is **not merged upstream** as of 2026-12-28 (NuRaft `master` HEAD remains `063bb93e`).
 
