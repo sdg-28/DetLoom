@@ -128,9 +128,9 @@ sim.unmet_sometimes(); // missing milestones show up here
 - In `run_campaign` each worker thread constructs its own `Sim`, so registries never cross threads and results are bit-exact across `threads=1` and `threads=4`.
 - If the SUT spawns its own OS threads, those threads must route back to a simulation thread (e.g. via `Scheduler::schedule_host_now`) before touching a failpoint; a thread with no live bound Sim observes all points as inactive.
 
-### Real-world adapter integration (unmodified NuRaft showcase)
+### Real-world adapter integration (unmodified NuRaft and SQLite showcases)
 
-As of 2026-12-28, DetLoom's own unmodified `eBay/NuRaft` showcase adapter (`showcase/nuraft/nuraft_detloom_adapter.hpp`) is the first production SUT adapter wired to this API. Its host receive loop evaluates a failpoint at the peer-RPC delivery seam:
+As of 2026-12-28, two DetLoom production showcase adapters are wired to this API. First, the unmodified `eBay/NuRaft` showcase adapter (`showcase/nuraft/nuraft_detloom_adapter.hpp`) evaluates a failpoint at the peer-RPC delivery seam:
 
 ```cpp
 if (DETLOOM_FAILPOINT("nuraft.rpc.deliver")) {
@@ -141,10 +141,27 @@ if (DETLOOM_FAILPOINT("nuraft.rpc.deliver")) {
 nuraft::ptr<nuraft::resp_msg> resp = server->deliver_rpc(*req);
 ```
 
-- **CLI:** `showcase/nuraft/nuraft_dst_showcase` accepts repeatable `--failpoint name[:prob[:max_fires]]` (defaults `prob=1.0`, `max_fires=1`; `0` = unlimited). The generic parser/helper lives in `showcase/common/failpoint_cli.hpp` (`FailpointCliSpec`, `parse_failpoint_spec`, `to_failpoint_config`) for reuse by other showcases. Documented NuRaft point: `nuraft.rpc.deliver`.
-- **Coverage assertion:** `setup_nuraft_scenario` registers each configured point on the `Sim`; any point with `prob > 0` adds `sim.expect_sometimes("failpoint:<name>")`. A campaign where the named branch never ran (including a typo/unwired point) ends `INCONCLUSIVE` instead of silently passing.
+- **CLI:** `showcase/nuraft/nuraft_dst_showcase` accepts repeatable `--failpoint name[:prob[:max_fires]]` (defaults `prob=1.0`, `max_fires=1`; `0` = unlimited). The generic parser/helper lives in `showcase/common/failpoint_cli.hpp` (`FailpointCliSpec`, `parse_failpoint_spec`, `to_failpoint_config`) for reuse by other showcases; its probability parser is a strict locale-independent ASCII decimal/exponent parser (rejects locale commas, whitespace, hex floats, `inf`/`nan`, trailing characters and out-of-range values). Documented NuRaft point: `nuraft.rpc.deliver`.
+- **Coverage assertion:** `setup_nuraft_scenario` registers each configured point on the `Sim`; any point with `prob > 0` adds `sim.expect_sometimes("failpoint:<name>")`. Campaigns enforce expectations directly, and the replay mode now also applies `unmet_sometimes()` (it previously only checked violation/fingerprint), so a typo/unwired point such as `nuraft.rpc.typo:1.0:1` ends `INCONCLUSIVE` (exit 1, 0 fires) in both replay and campaign modes instead of silently passing.
 - **Default-off guarantee:** without `--failpoint`, the point is unregistered and `should_fire()` returns `false` without touching any RNG stream or trace event, so existing commands, output, and fingerprints are byte-identical. When enabled and firing, the adapter records a `FAILPOINT ... drop <type>` trace note plus the automatic coverage milestone, and replay remains deterministic: `--mode replay --seed 10 --nodes 3 --duration-ms 2000 --failpoint nuraft.rpc.deliver:1.0:1` reports `[REPLAY MATCH]` with fingerprint `0xa8144756373f08e5` and `Failpoints fired: nuraft.rpc.deliver=1`.
 - **Scope / limits:** this injection drops one arriving **peer** RPC (the adapter's simulated network carries peer-to-peer NuRaft messages; client workload calls `append_entries` directly in-process). It relies on the sender's normal RPC timeout/retry path, is exercised by voting/append campaigns, and does not claim long-lived `sync_log`/`join`/`leave` or permanent-loss survival. The receive loop runs on the host coroutine owned by DetLoom's single-threaded scheduler, satisfying the simulation-thread binding contract. We intentionally do not hook `VirtualDiskLogStore::flush`: upstream `raft_server::store_log_entry` calls `system_exit(N21_log_flush_failed)` on config-entry flush failure, which would be an adapter-induced fatal exit rather than a recoverable error branch.
+
+### Real-world adapter integration (unmodified SQLite VFS showcase)
+
+Second, the unmodified SQLite 3 showcase VFS (`showcase/sqlite/sqlite_vfs.hpp::xSync`) evaluates a failpoint at the real fsync boundary:
+
+```cpp
+if (f->vfs->omit_fsync) return SQLITE_OK;
+if (DETLOOM_FAILPOINT("sqlite.vfs.sync")) {
+    return SQLITE_IOERR_FSYNC; // recoverable sync error injected into SQLite's VFS
+}
+const auto res = f->vfs->disk_.fsync_sync(f->path);
+```
+
+- **Why SQLite first (not LevelDB):** `DetLoomSqliteVfs` is single-threaded (`SQLITE_THREADSAFE=0`) and runs on the Sim thread, so the thread-local binding contract holds trivially. LevelDB's `DiskEnv` writer can execute on its background compaction worker (`std::thread`), where an unbound failpoint silently returns `false`; wiring LevelDB requires routing that worker back through the scheduler first.
+- **CLI / scenario:** `sqlite_crash_fuzz --mode sync-failpoint --journal <delete|wal> --seed <N> --failpoint sqlite.vfs.sync:1.0:1` (repeatable `--failpoint`, same syntax/parser as NuRaft; only valid with `--mode sync-failpoint`, other modes reject it with exit 2). The scenario opens the schema before arming the point, commits a 3-row transaction, verifies that a transaction error came from the injected failpoint (`fires("sqlite.vfs.sync") > 0` so a real adapter failure is never masked), explicitly runs `ROLLBACK;` if SQLite is still inside a transaction, checks autocommit restoration, crash-recovers the `VirtualDisk` image with `PRAGMA integrity_check == "ok"` and pre/post ACID atomicity, then retries on a fresh VFS (bounded to 8 attempts). A successful retry must pass final `integrity_check` and exact KV equality. An unknown point (`sqlite.vfs.typo`) or an unlimited fault (`max_fires=0`) left armed for 8 attempts returns `INCONCLUSIVE` (exit 1); `prob=0` passes with 0 fires/0 aborts.
+- **Verified results:** DELETE seed 1 `--failpoint sqlite.vfs.sync:1.0:1` → `Failpoint aborts: 1 | Retry successes: 1 | Crashes: 1`, `[REPLAY MATCH]`, TraceHash `0x901b2d259edd854e`; WAL seed 2 → `[REPLAY MATCH]`, TraceHash `0xd11e4acb6fa2be32`. Default-off (`--mode sync-failpoint --journal delete --seed 1`) is `0x952076ce676cc448`, identical to `prob=0` and zero-fire traces; existing SQLite fuzz/replay/missing-sync/wal-mvcc/pragma-chaos outputs and fingerprints are unchanged.
+- **Honest failure-model limits:** after `COMMIT` returns `SQLITE_IOERR_FSYNC`, SQLite may leave the durable image in either pre- or post-transaction state (observed `recovered=post_txn` here after autocommit had already been restored); the harness accepts either atomic state and retries with idempotent `INSERT OR REPLACE` writes. The explicit `ROLLBACK;` is harness behavior, not a claim that SQLite's kernel automatically rolls back an active connection on fsync failure. CuttleFS (USENIX ATC'20) documents real fsync-failure paths where applications (including SQLite) can lose data or corrupt in-memory state, so pass/fail here is an observation on the modeled `VirtualDisk` trace, not a universal guarantee; any failed `integrity_check` or KV mismatch is still reported as `SqliteCrashViolation`. The failpoint is inside DetLoom's custom VFS, not SQLite's `os_unix.c`, so OS page-cache/directory-fsync semantics are outside this model.
 
 ### Lifecycle rules
 
@@ -157,4 +174,4 @@ nuraft::ptr<nuraft::resp_msg> resp = server->deliver_rpc(*req);
 
 - Probability is evaluated per call, not per operation; there is no automatic delay, hang, or panic — the branch code itself decides what happens when the point fires.
 - Invalid probability values are normalized safely (NaN → 0, outside `[0,1]` clamped), not rejected; `max_fires` counts fires within one Sim only.
-- As of 2026-12-28 the unmodified `eBay/NuRaft` showcase adapter is the only production SUT adapter wired to failpoints (`nuraft.rpc.deliver`); `tests/test_failpoint.cpp` now covers 13 scenarios (including evaluated-but-inactive disabled / probability-0 / capped fingerprint and host-RNG identity) and `examples/failpoint_demo.cpp` remains the API demo (seed 42: retry branch 6 fires, recovery branch 1 fire, replay TraceHash `0xddb758877252ab49`, repeated runs MATCH).
+- As of 2026-12-28 two production showcase adapters are wired to failpoints: unmodified `eBay/NuRaft` (`nuraft.rpc.deliver`) and unmodified SQLite VFS (`sqlite.vfs.sync`); `tests/test_failpoint.cpp` covers 13 scenarios (including evaluated-but-inactive disabled / probability-0 / capped fingerprint and host-RNG identity) and `examples/failpoint_demo.cpp` remains the API demo (seed 42: retry branch 6 fires, recovery branch 1 fire, replay TraceHash `0xddb758877252ab49`, repeated runs MATCH).

@@ -950,6 +950,16 @@ int main(int argc, char** argv) {
         (void)sim2.run_and_finalize(horizon);
         const uint64_t fp2 = sim2.trace().fingerprint();
 
+        auto apply_unmet_expectations = [](Sim& sim) {
+            const auto unmet = sim.unmet_sometimes();
+            if (unmet.empty() || sim.inconclusive_reason()) return;
+            std::string reason = "unmet coverage expectation(s):";
+            for (const auto& name : unmet) reason += " " + name;
+            sim.mark_inconclusive(std::move(reason));
+        };
+        apply_unmet_expectations(sim1);
+        apply_unmet_expectations(sim2);
+
         const bool matched = fp1 == fp2 && sim1.violation() == sim2.violation() &&
             sim1.now() == sim2.now() && sim1.coverage_counts() == sim2.coverage_counts() &&
             sim1.inconclusive_reason() == sim2.inconclusive_reason();

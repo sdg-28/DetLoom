@@ -1,5 +1,6 @@
 #include "sqlite_vfs.hpp"
 #include "../common/cli_helpers.hpp"
+#include "../common/failpoint_cli.hpp"
 
 #include "detloom/chaos.hpp"
 #include "detloom/rng.hpp"
@@ -32,9 +33,10 @@ using detloom::TraceKind;
 using detloom::VirtualDisk;
 using detloom::showcase::parse_int_strict;
 using detloom::showcase::summarize_diff;
+namespace showcase = detloom::showcase;
 
 struct FuzzOptions {
-    std::string mode = "fuzz";       // "fuzz" | "replay" | "missing-sync" | "wal-mvcc" | "pragma-chaos"
+    std::string mode = "fuzz";       // "fuzz" | "replay" | "missing-sync" | "wal-mvcc" | "pragma-chaos" | "sync-failpoint"
     std::string journal = "both";    // "delete" | "wal" | "both"
     uint64_t seed_start = 1;
     uint64_t num_seeds = 24;
@@ -42,13 +44,15 @@ struct FuzzOptions {
     bool shrink = true;
     bool expect_bug = false;
     std::string trace_out;
+    std::vector<showcase::FailpointCliSpec> failpoints;
 };
 
 void print_usage(const char* prog) {
     std::cout
         << "DetLoom SQLite 3 Automated VFS Crash-Consistency Fuzzer (Unmodified SQLite 3.49.1)\n\n"
         << "Usage: " << prog << " [options]\n"
-        << "  --mode <fuzz|replay|missing-sync|wal-mvcc|pragma-chaos>  Mode (default: fuzz)\n"
+        << "  --mode <fuzz|replay|missing-sync|wal-mvcc|pragma-chaos|sync-failpoint>\n"
+        << "                                     Execution mode (default: fuzz)\n"
         << "  --journal <delete|wal|both>        SQLite journal mode (default: both)\n"
         << "  --seed <N>                         Start/replay seed (default: 1)\n"
         << "  --seeds <N>                        Number of seeds (default: 24)\n"
@@ -56,6 +60,10 @@ void print_usage(const char* prog) {
         << "  --no-shrink                        Skip ddmin workload shrinking\n"
         << "  --trace-out <path.jsonl>           Export JSONL trace\n"
         << "  --expect-bug                       Exit 0 if SqliteCrashViolation occurs\n"
+        << "  --failpoint <name[:prob[:max_fires]]>\n"
+        << "                                     Inject a bounded code-internal failpoint (repeatable;\n"
+        << "                                     sync-failpoint mode only; default prob=1, max_fires=1,\n"
+        << "                                     0=unlimited; SQLite point: sqlite.vfs.sync)\n"
         << "  -h, --help                         Show this help\n";
 }
 
@@ -73,11 +81,25 @@ bool parse_args(int argc, char** argv, FuzzOptions& opt) {
             std::exit(0);
         } else if (arg == "--mode" && next_val(val)) {
             if (val != "fuzz" && val != "replay" && val != "missing-sync" &&
-                val != "wal-mvcc" && val != "pragma-chaos") {
+                val != "wal-mvcc" && val != "pragma-chaos" && val != "sync-failpoint") {
                 std::cerr << "Invalid --mode: " << val << "\n";
                 return false;
             }
             opt.mode = std::string(val);
+        } else if (arg == "--failpoint" && next_val(val)) {
+            showcase::FailpointCliSpec spec;
+            std::string err;
+            if (!showcase::parse_failpoint_spec(val, spec, err)) {
+                std::cerr << "Invalid --failpoint value: " << val << " (" << err << ")\n";
+                return false;
+            }
+            for (const auto& existing : opt.failpoints) {
+                if (existing.name == spec.name) {
+                    std::cerr << "Duplicate --failpoint name: " << spec.name << "\n";
+                    return false;
+                }
+            }
+            opt.failpoints.push_back(std::move(spec));
         } else if (arg == "--journal" && next_val(val)) {
             if (val != "delete" && val != "wal" && val != "both") {
                 std::cerr << "Invalid --journal: " << val << "\n";
@@ -118,6 +140,10 @@ bool parse_args(int argc, char** argv, FuzzOptions& opt) {
     }
     if (opt.num_seeds - 1 > std::numeric_limits<uint64_t>::max() - opt.seed_start) {
         std::cerr << "Invalid seed range overflow\n";
+        return false;
+    }
+    if (!opt.failpoints.empty() && opt.mode != "sync-failpoint") {
+        std::cerr << "Invalid --failpoint: only supported with --mode sync-failpoint\n";
         return false;
     }
     return true;
@@ -457,9 +483,12 @@ struct RunOutcome {
     uint64_t mvcc_checks = 0;
     uint64_t journal_switches = 0;
     uint64_t savepoint_txns = 0;
+    uint64_t failpoint_aborts = 0;
+    uint64_t failpoint_retries = 0;
     uint64_t torn_writes = 0;
     uint64_t trace_events = 0;
     uint64_t trace_fingerprint = 0;
+    std::map<std::string, uint64_t> failpoint_fires;
 
     bool matches(const RunOutcome& o) const noexcept {
         return ok == o.ok && inconclusive == o.inconclusive && violation == o.violation &&
@@ -469,7 +498,9 @@ struct RunOutcome {
                double_crashes == o.double_crashes && enospc_aborts == o.enospc_aborts &&
                mvcc_snapshots == o.mvcc_snapshots && mvcc_checks == o.mvcc_checks &&
                journal_switches == o.journal_switches && savepoint_txns == o.savepoint_txns &&
-               torn_writes == o.torn_writes && trace_fingerprint == o.trace_fingerprint;
+               failpoint_aborts == o.failpoint_aborts && failpoint_retries == o.failpoint_retries &&
+               torn_writes == o.torn_writes && trace_fingerprint == o.trace_fingerprint &&
+               failpoint_fires == o.failpoint_fires;
     }
 };
 
@@ -483,10 +514,12 @@ RunOutcome execute_workload(uint64_t seed,
                             const std::string& mode,
                             const std::string& journal_pref,
                             bool record_trace,
-                            const std::string& trace_out_path = {}) {
+                            const std::string& trace_out_path = {},
+                            const std::vector<showcase::FailpointCliSpec>& failpoints = {}) {
     RunOutcome out;
     const bool wal_mvcc = (mode == "wal-mvcc");
     const bool pragma_chaos = (mode == "pragma-chaos");
+    const bool sync_failpoint = (mode == "sync-failpoint");
     out.journal_used = wal_mvcc ? "wal" : select_journal_for_seed(journal_pref, seed);
     bool use_wal = (out.journal_used == "wal");
     const bool omit_fsync = (mode == "missing-sync");
@@ -539,6 +572,15 @@ RunOutcome execute_workload(uint64_t seed,
         out.ok = false;
         out.violation = "AdapterError: initial sqlite3_open_v2/schema failed: " + *open_err;
         return out;
+    }
+
+    // Register failpoints only after schema setup so injected VFS sync errors hit the
+    // explicit scenario transaction rather than database creation.
+    for (const auto& spec : failpoints) {
+        sim.set_failpoint(spec.name, showcase::to_failpoint_config(spec));
+        if (spec.probability > 0.0) {
+            sim.expect_sometimes("failpoint:" + spec.name);
+        }
     }
 
     // Concurrent WAL snapshot reader connections (used in --mode wal-mvcc).
@@ -706,6 +748,125 @@ RunOutcome execute_workload(uint64_t seed,
         }
         return true;
     };
+
+    // --mode sync-failpoint: exercise a real recoverable SQLite I/O error branch.
+    // The VFS xSync boundary evaluates DETLOOM_FAILPOINT("sqlite.vfs.sync") and returns
+    // SQLITE_IOERR_FSYNC when it fires. The workload aborts, rolls back, crash-recovers
+    // the image (pre- or post-transaction atomic state), then retries on a fresh VFS.
+    if (sync_failpoint) {
+        const std::vector<RowMutation> muts = {
+            RowMutation{/*is_delete=*/false, "k1", "value-1"},
+            RowMutation{/*is_delete=*/false, "k2", "value-2"},
+            RowMutation{/*is_delete=*/false, "k3", "value-3"},
+        };
+        const KvMap pre_kv = committed_kv;
+        const KvMap post_kv = apply_mutations(pre_kv, muts);
+
+        auto finish = [&]() -> RunOutcome {
+            out.trace_events = sim.trace().event_count();
+            out.trace_fingerprint = sim.trace().fingerprint();
+            for (const auto& spec : failpoints) {
+                out.failpoint_fires[spec.name] = sim.failpoints().fires(spec.name);
+            }
+            if (!trace_out_path.empty() && !sim.trace().write_jsonl(trace_out_path)) {
+                out.ok = false;
+                out.violation = "IoWriteError: Failed to write JSONL trace to: " + trace_out_path;
+            }
+            return out;
+        };
+        auto fail_scenario = [&](size_t step, const std::string& msg,
+                                  bool record_invariant) -> RunOutcome {
+            out.ok = false;
+            out.failed_step = step;
+            out.violation = msg;
+            if (record_invariant) {
+                sim.trace().record(TimePoint::epoch() +
+                                       Duration::milliseconds(static_cast<int64_t>(step + 1)),
+                                   TraceKind::InvariantFail, "SqliteCrashViolation",
+                                   "sync_failpoint", msg);
+            }
+            return finish();
+        };
+
+        constexpr int kMaxAttempts = 8;
+        bool retry_succeeded = false;
+        for (int attempt = 0; attempt < kMaxAttempts; ++attempt) {
+            const size_t step = static_cast<size_t>(attempt);
+            const TimePoint step_t =
+                TimePoint::epoch() + Duration::milliseconds(static_cast<int64_t>(step + 1));
+            auto txn_err = run_txn_sql(db.db, muts, true);
+            if (txn_err) {
+                if (sim.failpoints().fires("sqlite.vfs.sync") == 0) {
+                    return fail_scenario(
+                        step, "AdapterError: sync-failpoint transaction failed without injected fsync fault: " +
+                                  *txn_err, false);
+                }
+                ++out.failpoint_aborts;
+                sim.trace().record(step_t, TraceKind::Note, "failpoint_io", {},
+                                   "attempt=" + std::to_string(attempt) +
+                                       " sync_failpoint_error=" + *txn_err);
+                if (!sqlite3_get_autocommit(db.db)) {
+                    if (auto rb_err = exec_sql(db.db, "ROLLBACK;")) {
+                        return fail_scenario(
+                            step, "SqliteCrashViolation: ROLLBACK after sync failpoint failed: " +
+                                      *rb_err, true);
+                    }
+                }
+                if (!sqlite3_get_autocommit(db.db)) {
+                    return fail_scenario(
+                        step,
+                        "SqliteCrashViolation: connection stayed in an explicit transaction after ROLLBACK",
+                        true);
+                }
+                VirtualDisk snapshot = *live_disk;
+                KvMap recovered_kv;
+                if (!verify_crash_image(verify_crash_image, step, snapshot, /*torn_rate=*/1.0,
+                                        /*reorder_rate=*/0.5, pre_kv, post_kv,
+                                        "after_sync_failpoint", /*advance_live=*/true,
+                                        /*test_double_crash=*/false, 0, &recovered_kv)) {
+                    return finish();
+                }
+                committed_kv = std::move(recovered_kv);
+                continue;
+            }
+            committed_kv = post_kv;
+            ++out.committed_txns;
+            if (out.failpoint_aborts > 0) {
+                ++out.failpoint_retries;
+                sim.trace().record(step_t, TraceKind::Note, "failpoint_io", {},
+                                   "attempt=" + std::to_string(attempt) + " retry_succeeded");
+            }
+            retry_succeeded = true;
+            break;
+        }
+        if (!retry_succeeded) {
+            out.inconclusive = true;
+            out.inconclusive_reason =
+                "sync failpoint remained armed for " + std::to_string(kMaxAttempts) +
+                " attempts (use a bounded max_fires such as 1)";
+            return finish();
+        }
+        auto [ierr, ic_text] = check_integrity(db.db);
+        if (ierr || ic_text != "ok") {
+            return fail_scenario(
+                0, "SqliteCrashViolation: post-retry integrity_check failed: " +
+                       (ierr ? *ierr : ic_text), true);
+        }
+        auto [qerr, actual] = read_all_kv(db.db);
+        if (qerr || actual != post_kv) {
+            return fail_scenario(
+                0, "SqliteCrashViolation: post-retry KV mismatch: " +
+                       (qerr ? *qerr : summarize_diff(post_kv, actual)), true);
+        }
+        auto unmet = sim.unmet_sometimes();
+        if (!unmet.empty()) {
+            out.inconclusive = true;
+            std::string reason = "unmet coverage expectation(s):";
+            for (const auto& name : unmet) reason += " " + name;
+            out.inconclusive_reason = std::move(reason);
+        }
+        return finish();
+    }
 
     for (size_t step = 0; step < ops.size(); ++step) {
         const SqlOp& op = ops[step];
@@ -1022,6 +1183,52 @@ int main(int argc, char** argv) {
     }
 
     const bool is_injected = (opt.mode == "missing-sync");
+
+    if (opt.mode == "sync-failpoint") {
+        RunOutcome r1 = execute_workload(opt.seed_start, {}, opt.mode, opt.journal,
+                                         !opt.trace_out.empty(), opt.trace_out, opt.failpoints);
+        if (r1.violation.starts_with("IoWriteError:")) {
+            std::cerr << r1.violation << "\n";
+            return 2;
+        }
+        RunOutcome r2 = execute_workload(opt.seed_start, {}, opt.mode, opt.journal,
+                                         false, {}, opt.failpoints);
+        const bool matched = r1.matches(r2);
+
+        std::cout << "=== DetLoom x SQLite 3 Sync-Failpoint Scenario (seed=" << opt.seed_start
+                  << ", journal=" << r1.journal_used << ") ===\n"
+                  << "  Committed txns: " << r1.committed_txns
+                  << " | Failpoint aborts: " << r1.failpoint_aborts
+                  << " | Retry successes: " << r1.failpoint_retries
+                  << " | Crashes: " << r1.crashes
+                  << " | Torn writes: " << r1.torn_writes << "\n";
+        if (!r1.failpoint_fires.empty()) {
+            std::cout << "  Failpoints fired:";
+            for (const auto& [name, fires] : r1.failpoint_fires) {
+                std::cout << " " << name << "=" << fires;
+            }
+            std::cout << "\n";
+        }
+        std::cout << "  TraceHash     : 0x" << std::hex << r1.trace_fingerprint << std::dec << "\n"
+                  << "  Replay check  : " << (matched ? "[REPLAY MATCH]" : "[REPLAY MISMATCH!]") << "\n";
+        if (!r1.ok) {
+            std::cout << "  VIOLATION @ step " << r1.failed_step << ": " << r1.violation << "\n";
+        } else if (r1.inconclusive) {
+            std::cout << "  Status: INCONCLUSIVE (" << r1.inconclusive_reason << ")\n";
+        } else {
+            std::cout << "  Status: PASSED\n";
+        }
+        if (!opt.trace_out.empty()) {
+            std::cout << "  Wrote JSONL trace to: " << opt.trace_out
+                      << " (" << r1.trace_events << " events)\n";
+        }
+        if (!matched) return 3;
+        if (!r1.ok) {
+            return (opt.expect_bug && r1.violation.starts_with("SqliteCrashViolation:")) ? 0 : 1;
+        }
+        if (r1.inconclusive) return 1;
+        return 0;
+    }
 
     if (opt.mode == "replay") {
         auto ops = generate_workload(opt.seed_start, opt.num_ops);

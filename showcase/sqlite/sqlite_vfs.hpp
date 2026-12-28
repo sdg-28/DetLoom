@@ -1,6 +1,7 @@
 #pragma once
 
 #include "detloom/disk.hpp"
+#include "detloom/failpoint.hpp"
 #include "detloom/rng.hpp"
 #include "detloom/scheduler.hpp"
 #include "sqlite3.h"
@@ -230,6 +231,12 @@ private:
         if (f->vfs->dead_process) return SQLITE_IOERR_FSYNC;
         if (f->vfs->omit_fsync) {
             return SQLITE_OK;
+        }
+        // Deterministic code-internal failpoint on the real VFS sync boundary: returns a
+        // recoverable SQLITE_IOERR_FSYNC so SQLite's commit/rollback and crash-recovery paths
+        // can be exercised without perturbing default (unregistered) execution.
+        if (DETLOOM_FAILPOINT("sqlite.vfs.sync")) {
+            return SQLITE_IOERR_FSYNC;
         }
         const auto res = f->vfs->disk_.fsync_sync(f->path);
         if (!res.ok()) return SQLITE_IOERR_FSYNC;
