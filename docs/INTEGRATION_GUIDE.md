@@ -128,6 +128,24 @@ sim.unmet_sometimes(); // missing milestones show up here
 - In `run_campaign` each worker thread constructs its own `Sim`, so registries never cross threads and results are bit-exact across `threads=1` and `threads=4`.
 - If the SUT spawns its own OS threads, those threads must route back to a simulation thread (e.g. via `Scheduler::schedule_host_now`) before touching a failpoint; a thread with no live bound Sim observes all points as inactive.
 
+### Real-world adapter integration (unmodified NuRaft showcase)
+
+As of 2026-12-28, DetLoom's own unmodified `eBay/NuRaft` showcase adapter (`showcase/nuraft/nuraft_detloom_adapter.hpp`) is the first production SUT adapter wired to this API. Its host receive loop evaluates a failpoint at the peer-RPC delivery seam:
+
+```cpp
+if (DETLOOM_FAILPOINT("nuraft.rpc.deliver")) {
+    env->sim.trace().record(env->sim.now(), TraceKind::Note, ctx.name(), pkt->from.host,
+                            "FAILPOINT nuraft.rpc.deliver drop " + msg_type_short(req->get_type()));
+    continue; // drop this arriving peer request; sender recovers via RPC timeout/retry
+}
+nuraft::ptr<nuraft::resp_msg> resp = server->deliver_rpc(*req);
+```
+
+- **CLI:** `showcase/nuraft/nuraft_dst_showcase` accepts repeatable `--failpoint name[:prob[:max_fires]]` (defaults `prob=1.0`, `max_fires=1`; `0` = unlimited). The generic parser/helper lives in `showcase/common/failpoint_cli.hpp` (`FailpointCliSpec`, `parse_failpoint_spec`, `to_failpoint_config`) for reuse by other showcases. Documented NuRaft point: `nuraft.rpc.deliver`.
+- **Coverage assertion:** `setup_nuraft_scenario` registers each configured point on the `Sim`; any point with `prob > 0` adds `sim.expect_sometimes("failpoint:<name>")`. A campaign where the named branch never ran (including a typo/unwired point) ends `INCONCLUSIVE` instead of silently passing.
+- **Default-off guarantee:** without `--failpoint`, the point is unregistered and `should_fire()` returns `false` without touching any RNG stream or trace event, so existing commands, output, and fingerprints are byte-identical. When enabled and firing, the adapter records a `FAILPOINT ... drop <type>` trace note plus the automatic coverage milestone, and replay remains deterministic: `--mode replay --seed 10 --nodes 3 --duration-ms 2000 --failpoint nuraft.rpc.deliver:1.0:1` reports `[REPLAY MATCH]` with fingerprint `0xa8144756373f08e5` and `Failpoints fired: nuraft.rpc.deliver=1`.
+- **Scope / limits:** this injection drops one arriving **peer** RPC (the adapter's simulated network carries peer-to-peer NuRaft messages; client workload calls `append_entries` directly in-process). It relies on the sender's normal RPC timeout/retry path, is exercised by voting/append campaigns, and does not claim long-lived `sync_log`/`join`/`leave` or permanent-loss survival. The receive loop runs on the host coroutine owned by DetLoom's single-threaded scheduler, satisfying the simulation-thread binding contract. We intentionally do not hook `VirtualDiskLogStore::flush`: upstream `raft_server::store_log_entry` calls `system_exit(N21_log_flush_failed)` on config-entry flush failure, which would be an adapter-induced fatal exit rather than a recoverable error branch.
+
 ### Lifecycle rules
 
 - The recommended contract is **same-thread construction and destruction**. Each thread keeps a stack of `shared_ptr` binding states; the stack back is the active Sim.
@@ -139,4 +157,4 @@ sim.unmet_sometimes(); // missing milestones show up here
 
 - Probability is evaluated per call, not per operation; there is no automatic delay, hang, or panic — the branch code itself decides what happens when the point fires.
 - Invalid probability values are normalized safely (NaN → 0, outside `[0,1]` clamped), not rejected; `max_fires` counts fires within one Sim only.
-- As of this writing no production SUT adapter has been wired to the failpoint API; behavior is covered by `tests/test_failpoint.cpp` and the self-checking `examples/failpoint_demo.cpp` (seed 42: retry branch 6 fires, recovery branch 1 fire, replay TraceHash `0xddb758877252ab49`, repeated runs MATCH).
+- As of 2026-12-28 the unmodified `eBay/NuRaft` showcase adapter is the only production SUT adapter wired to failpoints (`nuraft.rpc.deliver`); `tests/test_failpoint.cpp` now covers 13 scenarios (including evaluated-but-inactive disabled / probability-0 / capped fingerprint and host-RNG identity) and `examples/failpoint_demo.cpp` remains the API demo (seed 42: retry branch 6 fires, recovery branch 1 fire, replay TraceHash `0xddb758877252ab49`, repeated runs MATCH).

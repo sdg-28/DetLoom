@@ -1,5 +1,6 @@
 #include "nuraft_detloom_adapter.hpp"
 #include "../common/cli_helpers.hpp"
+#include "../common/failpoint_cli.hpp"
 #include "detloom/linearizability.hpp"
 
 #include <cmath>
@@ -40,6 +41,7 @@ struct ShowcaseOptions {
     bool expect_bug = false;
     bool verbose = false;
     std::string trace_out;
+    std::vector<showcase::FailpointCliSpec> failpoints;
 };
 
 void print_usage(const char* prog) {
@@ -60,6 +62,10 @@ void print_usage(const char* prog) {
         << "  --no-shrink                          Skip ddmin fault schedule shrinking\n"
         << "  --trace-out <path.jsonl>             Export minimized failing trace to JSONL\n"
         << "  --expect-bug                         Exit 0 if a Raft safety violation is reproduced\n"
+        << "  --failpoint <name[:prob[:max_fires]]>\n"
+        << "                                       Inject a bounded code-internal failpoint (repeatable;\n"
+        << "                                       default prob=1, max_fires=1, 0=unlimited; NuRaft point:\n"
+        << "                                       nuraft.rpc.deliver)\n"
         << "  --verbose                            Print NuRaft INFO/WARN logs to stderr\n"
         << "  -h, --help                           Show this help\n";
 }
@@ -160,6 +166,20 @@ bool parse_args(int argc, char** argv, ShowcaseOptions& opt) {
                 return false;
             }
             opt.trace_out = std::string(val);
+        } else if (arg == "--failpoint" && next_val(val)) {
+            showcase::FailpointCliSpec spec;
+            std::string err;
+            if (!showcase::parse_failpoint_spec(val, spec, err)) {
+                std::cerr << "Invalid --failpoint value: " << val << " (" << err << ")\n";
+                return false;
+            }
+            for (const auto& existing : opt.failpoints) {
+                if (existing.name == spec.name) {
+                    std::cerr << "Duplicate --failpoint name: " << spec.name << "\n";
+                    return false;
+                }
+            }
+            opt.failpoints.push_back(std::move(spec));
         } else {
             std::cerr << "Unknown or incomplete argument: " << arg << "\n";
             return false;
@@ -776,6 +796,12 @@ std::shared_ptr<ClusterEnv> setup_nuraft_scenario(Sim& sim,
     sim.set_disk_fault_config(disk_cfg);
 
     auto env = std::make_shared<ClusterEnv>(sim);
+    for (const auto& spec : opt.failpoints) {
+        sim.set_failpoint(spec.name, showcase::to_failpoint_config(spec));
+        if (spec.probability > 0.0) {
+            sim.expect_sometimes("failpoint:" + spec.name);
+        }
+    }
 
     const bool membership_mode = (opt.mode == "membership-chaos" || opt.mode == "transfer-chaos");
     const bool transfer_mode = (opt.mode == "transfer-chaos");
@@ -947,6 +973,15 @@ int main(int argc, char** argv) {
         } else {
             std::cout << "  Status: PASSED (no violation on this seed)\n";
         }
+        if (!opt.failpoints.empty()) {
+            std::cout << "  Failpoints fired:";
+            for (const auto& spec : opt.failpoints) {
+                const auto it = sim1.coverage_counts().find("failpoint:" + spec.name);
+                std::cout << " " << spec.name << "="
+                          << (it != sim1.coverage_counts().end() ? it->second : 0);
+            }
+            std::cout << "\n";
+        }
 
         if (!opt.trace_out.empty()) {
             if (!sim1.trace().write_jsonl(opt.trace_out)) {
@@ -974,7 +1009,16 @@ int main(int argc, char** argv) {
                   << " | disk_enospc: " << opt.disk_enospc_rate;
     }
     std::cout << " | Seeds: " << opt.seed_start << ".." << (opt.seed_start + opt.num_seeds - 1)
-              << " | Threads: " << opt.threads << "\n";
+              << " | Threads: " << opt.threads;
+    if (!opt.failpoints.empty()) {
+        std::cout << " | failpoints=";
+        for (size_t i = 0; i < opt.failpoints.size(); ++i) {
+            if (i > 0) std::cout << ",";
+            std::cout << opt.failpoints[i].name << ":" << opt.failpoints[i].probability
+                      << ":" << opt.failpoints[i].max_fires;
+        }
+    }
+    std::cout << "\n";
 
     CampaignConfig camp;
     camp.base_seed = opt.seed_start;
@@ -995,6 +1039,15 @@ int main(int argc, char** argv) {
         std::cout << ", " << summary.inconclusive_seeds.size() << " inconclusive";
     }
     std::cout << "\n";
+    if (!opt.failpoints.empty()) {
+        std::cout << "  Failpoints fired:";
+        for (const auto& spec : opt.failpoints) {
+            const auto it = summary.coverage_counts.find("failpoint:" + spec.name);
+            std::cout << " " << spec.name << "="
+                      << (it != summary.coverage_counts.end() ? it->second : 0);
+        }
+        std::cout << "\n";
+    }
     if (opt.snapshot_distance > 0) {
         auto created_it = summary.coverage_counts.find("nuraft_snapshot_created");
         auto applied_it = summary.coverage_counts.find("nuraft_snapshot_applied");

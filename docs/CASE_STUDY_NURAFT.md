@@ -78,6 +78,10 @@ python3 tools/render_trace.py nuraft_seed10.jsonl -o nuraft_seed10.html
 # Run injected missing-fsync durability scenario
 ./build-nuraft/showcase/nuraft/nuraft_dst_showcase \
   --mode missing-fsync --seed 4 --seeds 1 --no-shrink
+
+# Inject one deterministic code-internal failpoint at the adapter's peer-RPC delivery seam
+./build-nuraft/showcase/nuraft/nuraft_dst_showcase \
+  --mode replay --seed 10 --nodes 3 --duration-ms 2000 --failpoint nuraft.rpc.deliver:1.0:1
 ```
 
 ### Verified Output (Unmodified `eBay/NuRaft @ 063bb93e5d56200e75209c7651de39e44bfc2694`)
@@ -148,6 +152,23 @@ python3 tools/render_trace.py nuraft_seed10.jsonl -o nuraft_seed10.html
 ```
 
 `N8` also reproduces under NuRaft's default `max_append_size = 100` (`--mode snapshot-chaos --max-append-size 100 --seeds 50 --threads 2 --no-shrink`: Seed 48, `4010.81 ms`, fingerprint `0xc2cbdca9aa94da34`, `[REPLAY MATCH]`, across 6,448 created / 517 applied snapshots) and under dynamic cluster reconfiguration (`--mode membership-chaos --max-append-size 100`: Seed 13, `2729.65 ms`, fingerprint `0x722478f137b2c989`, `[REPLAY MATCH]`, after `add_srv`/`remove_srv` cycles; 180-seed `membership-chaos` scans across `snapshot-distance=0` and `snapshot-distance=10` with `max_append_size=1` passed 180/180 across 738 `add_srv` and 401 `remove_srv` transitions with zero false positives).
+
+#### 3b) Deterministic Code-Internal Failpoint (`--failpoint nuraft.rpc.deliver:1.0:1`)
+
+```bash
+./build-nuraft/showcase/nuraft/nuraft_dst_showcase \
+  --mode replay --seed 10 --nodes 3 --duration-ms 2000 --failpoint nuraft.rpc.deliver:1.0:1
+```
+
+```text
+=== DetLoom x eBay/NuRaft Replay (seed=10) ===
+  Elections: 1 | Writes submitted: 75 | App commits: 222
+  Determinism check: fp1=0xa8144756373f08e5 fp2=0xa8144756373f08e5 [REPLAY MATCH]
+  Status: PASSED (no violation on this seed)
+  Failpoints fired: nuraft.rpc.deliver=1
+```
+
+`nuraft.rpc.deliver` is evaluated in the adapter's peer-RPC receive loop; on its first evaluation with `prob=1.0, max_fires=1` it drops that arriving request before `server->deliver_rpc(*req)`, records trace note `FAILPOINT nuraft.rpc.deliver drop <type>` and coverage milestone `failpoint:nuraft.rpc.deliver`, and the sender recovers through the existing 65ms RPC timeout/retry path. With no `--failpoint` flag the branch is unevaluated/disabled, producing the unchanged baseline outputs and fingerprints above. For `--mode chaos --seed 10 --seeds 1 --nodes 3 --duration-ms 2000 --no-shrink --failpoint nuraft.rpc.deliver` the campaign also passes with `Failpoints fired: nuraft.rpc.deliver=1`; malformed specs and duplicate names exit 2, and `tests/test_failpoint.cpp` now has 13 scenarios.
 
 ---
 

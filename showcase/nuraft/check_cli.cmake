@@ -15,6 +15,11 @@ check_cli(2 "Invalid" --snapshot-distance -1)
 check_cli(2 "Invalid" --disk-io-error-rate 1.5)
 check_cli(2 "Invalid" --disk-enospc-rate -0.1)
 check_cli(2 "Invalid" --disk-enospc-rate nan)
+check_cli(2 "Invalid --failpoint value" --failpoint :)
+check_cli(2 "Invalid --failpoint value" --failpoint x:1.5)
+check_cli(2 "Invalid --failpoint value" --failpoint x:nan)
+check_cli(2 "Invalid --failpoint value" --failpoint x:0.5:abc)
+check_cli(2 "Duplicate --failpoint name" --failpoint x --failpoint x)
 check_cli(1 "INCONCLUSIVE" --mode replay --duration-ms 1)
 check_cli(1 "INCONCLUSIVE" --mode replay --duration-ms 1 --expect-bug)
 check_cli(1 "INCONCLUSIVE" --seeds 1 --duration-ms 1)
@@ -78,6 +83,24 @@ if(PIN_LIBSTDCXX_FP)
 else()
     check_cli(0 "REPLAY MATCH" --mode transfer-chaos --snapshot-distance 0
         --seeds 80 --threads 2 --no-shrink --expect-bug)
+endif()
+
+# Code-internal failpoint wired into the real NuRaft adapter: replay is deterministic
+# and the coverage milestone proves the injected RPC-delivery branch actually ran.
+if(PIN_LIBSTDCXX_FP)
+    check_cli(0 "0xa8144756373f08e5" --mode replay --seed 10 --nodes 3 --duration-ms 2000
+        --failpoint nuraft.rpc.deliver:1.0:1)
+else()
+    check_cli(0 "REPLAY MATCH" --mode replay --seed 10 --nodes 3 --duration-ms 2000
+        --failpoint nuraft.rpc.deliver:1.0:1)
+endif()
+if(NOT output MATCHES "Failpoints fired: nuraft\\.rpc\\.deliver=1")
+    message(FATAL_ERROR "Expected failpoint coverage milestone to fire once:\n${output}")
+endif()
+check_cli(0 "No violations found" --mode chaos --seed 10 --seeds 1 --nodes 3
+    --duration-ms 2000 --no-shrink --failpoint nuraft.rpc.deliver)
+if(NOT output MATCHES "Failpoints fired: nuraft\\.rpc\\.deliver=1")
+    message(FATAL_ERROR "Expected failpoint to fire in campaign mode:\n${output}")
 endif()
 
 set(trace "${CMAKE_CURRENT_BINARY_DIR}/short-replay.jsonl")

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "detloom/detloom.hpp"
+#include "detloom/failpoint.hpp"
 #include "libnuraft/debugging_options.hxx"
 #include "libnuraft/nuraft.hxx"
 
@@ -1551,6 +1552,18 @@ inline detloom::Task run_nuraft_node(detloom::HostContext& ctx,
             if (it->second.req_delivered) continue; // Guard against duplicate UDP delivery
             it->second.req_delivered = true;
             auto req = it->second.req;
+            // Code-internal failpoint at the adapter's RPC delivery seam: drop one arriving
+            // peer request before any NuRaft processing or heartbeat bookkeeping runs. The
+            // sender recovers via its normal RPC timeout/retry path, while the coverage
+            // milestone "failpoint:nuraft.rpc.deliver" proves the injected branch actually
+            // ran. Default-off (unregistered) evaluates to false without touching RNG/trace.
+            if (DETLOOM_FAILPOINT("nuraft.rpc.deliver")) {
+                env->sim.trace().record(
+                    env->sim.now(), detloom::TraceKind::Note, ctx.name(), pkt->from.host,
+                    "FAILPOINT nuraft.rpc.deliver drop " +
+                        std::string(msg_type_short(req->get_type())));
+                continue;
+            }
             if (req->get_type() == nuraft::msg_type::pre_vote_request) {
                 server->sync_virtual_hb_elapsed(timer->is_virtual_hb_expired());
             } else if (req->get_type() == nuraft::msg_type::append_entries_request ||

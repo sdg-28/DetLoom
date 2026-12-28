@@ -6,7 +6,7 @@
 
 > **Design focus:** Many DST frameworks require rewriting the system under test around framework-specific coroutines and only ship synthetic demos. DetLoom provides both C++20 coroutine and synchronous/callback integration seams so existing C/C++ codebases can run deterministically under network partitions, host pauses, and crash-consistent storage faults.
 
-> **What's new in v1.2.0 (2026-12-28):** deterministic code-internal **Failpoint / Buggify** registry (`detloom/failpoint.hpp`), **`FaultSchedule` JSON persistence** for portable regression artifacts, and independent verification of a community-proposed fix for [`eBay/NuRaft#695`](https://github.com/eBay/NuRaft/issues/695) (both native `N8`/`N16` repros and DST `snapshot-chaos` campaigns; not merged upstream). **Follow-up (2026-12-28):** upstream PR [`eBay/NuRaft#699`](https://github.com/eBay/NuRaft/pull/699) opened with the community clamp patch (authored by `budspencersp`) and a deterministic regression test; verification extended to Linux GCC 13.3, no-Asio `ctest` 11/11 under ASan+UBSan, Asio-enabled `runtests.sh` 17 binaries under ASan-only, and real Asio TCP under ASan+UBSan. See [`docs/RELEASE_NOTES_v1.2.0.md`](docs/RELEASE_NOTES_v1.2.0.md) and [`docs/UPSTREAM_695_FIX_VERIFICATION.md`](docs/UPSTREAM_695_FIX_VERIFICATION.md).
+> **What's new in v1.2.0 (2026-12-28):** deterministic code-internal **Failpoint / Buggify** registry (`detloom/failpoint.hpp`), **`FaultSchedule` JSON persistence** for portable regression artifacts, and independent verification of a community-proposed fix for [`eBay/NuRaft#695`](https://github.com/eBay/NuRaft/issues/695) (both native `N8`/`N16` repros and DST `snapshot-chaos` campaigns; not merged upstream). **Follow-up (2026-12-28):** upstream PR [`eBay/NuRaft#699`](https://github.com/eBay/NuRaft/pull/699) opened with the community clamp patch (authored by `budspencersp`) and a deterministic regression test; verification extended to Linux GCC 13.3, no-Asio `ctest` 11/11 under ASan+UBSan, Asio-enabled `runtests.sh` 17 binaries under ASan-only, and real Asio TCP under ASan+UBSan. **Post-v1.2.0 update (2026-12-28):** the unmodified NuRaft showcase adapter is now wired to the failpoint API at its RPC delivery seam (`--failpoint nuraft.rpc.deliver`, default-off; deterministic replay `0xa8144756373f08e5`), with evaluated-inactive fingerprint-identity coverage added to `tests/test_failpoint.cpp`. See [`docs/RELEASE_NOTES_v1.2.0.md`](docs/RELEASE_NOTES_v1.2.0.md), [`docs/UPSTREAM_695_FIX_VERIFICATION.md`](docs/UPSTREAM_695_FIX_VERIFICATION.md), and [`CHANGELOG.md`](CHANGELOG.md).
 
 ## Verified Real-World C/C++ Integrations (Zero Upstream Patches)
 
@@ -85,6 +85,10 @@ python3 tools/render_trace.py nuraft_bug.jsonl -o nuraft_bug.html
 
 # Run injected missing-fsync durability fault scenario (Seed 4, 0xa671b8e8f63e15e5)
 ./build-nuraft/showcase/nuraft/nuraft_dst_showcase --mode missing-fsync --seed 4 --seeds 1 --no-shrink
+
+# Inject one deterministic code-internal failpoint at the RPC delivery seam (default prob=1, max_fires=1;
+# replay remains bit-exact, fingerprint 0xa8144756373f08e5, and reports Failpoints fired: nuraft.rpc.deliver=1)
+./build-nuraft/showcase/nuraft/nuraft_dst_showcase --mode replay --seed 10 --nodes 3 --duration-ms 2000 --failpoint nuraft.rpc.deliver:1.0:1
 ```
 
 ---
@@ -139,7 +143,7 @@ Existing C++ systems (`NuRaft`, `LevelDB`, `RocksDB`, `SQLite` VFS) typically ex
 - **Synchronous Storage Interfaces** (`log_store`, `Env`, `VFS`) → liveness-guarded `HostDisk::write_file_sync` / `pwrite_sync` / `append_sync` / `fsync_sync` / `rename_file_sync` / `read_file_sync` backed by DetLoom's crash-consistent `VirtualDisk` (page cache, crash rollback, torn writes, `crash_reorder_rate`).
 - **Network & RPC** → `UdpSocket` / `TcpStream` / `rpc::send_rpc` with partitions, one-way cuts, heavy-tail `LatencyDistribution`, reordering, and automatic SVG trace arrows.
 - **Quorum Chaos & Shrinking** → `FaultAction::PartitionGroup` + `shrink_fault_schedule` / generic `detloom::ddmin_shrink<T>` shrinks multi-node fault schedules or custom workloads down to minimal 1-minimal reproducers; `FaultSchedule::to_json` / `from_json` + `save_fault_schedule` / `load_fault_schedule` persist and replay shrunk schedules as portable regression artifacts.
-- **Code-Internal Fault Points** → `sim.set_failpoint("name", FailpointConfig{...})` + `DETLOOM_FAILPOINT("name")` inject named, bounded, deterministic failpoints inside SUT error/retry/recovery branches (independent seed-derived RNG stream, coverage milestone `failpoint:<name>`).
+- **Code-Internal Fault Points** → `sim.set_failpoint("name", FailpointConfig{...})` + `DETLOOM_FAILPOINT("name")` inject named, bounded, deterministic failpoints inside SUT error/retry/recovery branches (independent seed-derived RNG stream, coverage milestone `failpoint:<name>`). The unmodified NuRaft showcase wires `DETLOOM_FAILPOINT("nuraft.rpc.deliver")` at its RPC delivery seam via optional CLI `--failpoint name[:prob[:max_fires]]` (default-off; configured points are asserted with `expect_sometimes`).
 - **Single Umbrella Header** → `#include "detloom/detloom.hpp"`.
 
 Read the step-by-step adoption patterns, determinism traps, and storage checklists in [**`docs/INTEGRATION_GUIDE.md`**](docs/INTEGRATION_GUIDE.md).
@@ -155,7 +159,7 @@ Read the step-by-step adoption patterns, determinism traps, and storage checklis
 | **Virtual Network & RPC** (`network.hpp`, `tcp.hpp`, `rpc.hpp`) | Per-directed-link FIFO bandwidth queueing, UDP (drop/dup/reorder/partition), TCP (backpressure, half-close, crash `RST`), and length-prefixed `rpc::send_rpc` / `rpc::recv_rpc`. |
 | **Crash-Consistent Disk** (`disk.hpp`) | Per-host persistent `VirtualDisk` surviving `crash()`/`restart()` with async **and** liveness-guarded `*_sync` APIs, page cache, `fsync`, paired POSIX `atomic_rename` crash semantics, dirty-extent torn writes, `crash_reorder_rate`, `bit_rot_rate`, `IoError`, and `NoSpace`. |
 | **Oracles, Chaos & Shrinking** (`linearizability.hpp`, `chaos.hpp`, `profiles.hpp`, `sim.hpp`) | Per-key KV `LinearizabilityChecker` (`Put`/`Get`/`Cas`), `FaultSchedule` with `PartitionGroup`, JSON persistence (`to_json`/`from_json`/`save_fault_schedule`/`load_fault_schedule`), generic `ddmin_shrink<T>` + `shrink_fault_schedule`, Swarm profiles, multi-core `run_campaign`, and `mark_reached`/`expect_sometimes` coverage assertions. |
-| **Failpoints / Buggify** (`failpoint.hpp`) | Deterministic code-internal named fault points on an independent seed-derived RNG stream: per-`Sim` registry (`enabled`/`probability`/`max_fires`), `shared_ptr`-backed per-thread binding stack (safe across sequential/LIFO/non-LIFO/cross-thread destruction), `DETLOOM_FAILPOINT(name)` macro, automatic coverage milestones `failpoint:<name>`. |
+| **Failpoints / Buggify** (`failpoint.hpp`) | Deterministic code-internal named fault points on an independent seed-derived RNG stream: per-`Sim` registry (`enabled`/`probability`/`max_fires`), `shared_ptr`-backed per-thread binding stack (safe across sequential/LIFO/non-LIFO/cross-thread destruction), `DETLOOM_FAILPOINT(name)` macro, automatic coverage milestones `failpoint:<name>`; wired into the unmodified NuRaft adapter at `nuraft.rpc.deliver` (`--failpoint`). |
 | **Tracing & Diff Tools** (`trace.hpp`, `tools/`) | Streaming 64-bit FNV-1a execution fingerprint, JSONL export, offline interactive SVG viewer (`tools/render_trace.py`), and first-divergence diff (`tools/trace_diff.py`). |
 
 ---

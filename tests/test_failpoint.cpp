@@ -337,6 +337,63 @@ static void test_unused_failpoint_does_not_alter_trace_fingerprint() {
     std::cout << "[PASS] test_unused_failpoint_does_not_alter_trace_fingerprint\n";
 }
 
+static void test_evaluated_inactive_failpoint_preserves_trace_fingerprint() {
+    // Every variant evaluates the failpoint on each loop iteration, then draws from the
+    // host RNG and logs it. Disabled, probability-0, and capped points must leave both the
+    // root/host RNG stream and the trace fingerprint identical to a plain scenario.
+    struct Result {
+        uint64_t fingerprint = 0;
+        uint64_t fires = 0;
+    };
+    auto run_variant = [](int variant) -> Result {
+        Sim sim(777, true);
+        if (variant == 1) {
+            sim.set_failpoint("inactive", FailpointConfig{/*enabled=*/false, 1.0, 0});
+        } else if (variant == 2) {
+            sim.set_failpoint("inactive", FailpointConfig{/*enabled=*/true, 0.0, 0});
+        } else if (variant == 3) {
+            sim.set_failpoint("inactive", FailpointConfig{/*enabled=*/true, 0.5, 1});
+        }
+        sim.register_host("worker", [variant](HostContext& ctx) -> Task {
+            bool skipped_first_fire = false;
+            for (int i = 0; i < 32; ++i) {
+                if (failpoint::should_fire("inactive")) {
+                    // Consume the single capped fire without touching the trace so the
+                    // remaining should_fire() calls exercise the max_fires cap path.
+                    if (variant == 3 && !skipped_first_fire) {
+                        skipped_first_fire = true;
+                    } else {
+                        ctx.log("FAILPOINT_BRANCH");
+                    }
+                }
+                co_await ctx.sleep(1_ms);
+            }
+            ctx.log("HOST_RNG=" + std::to_string(ctx.rng().next_u64()));
+        });
+        sim.run_for(40_ms);
+        Result r;
+        r.fingerprint = sim.trace().fingerprint();
+        const auto it = sim.coverage_counts().find("failpoint:inactive");
+        r.fires = (it != sim.coverage_counts().end()) ? it->second : 0;
+        return r;
+    };
+
+    const Result plain = run_variant(0);
+    const Result disabled = run_variant(1);
+    const Result zero_prob = run_variant(2);
+    const Result capped = run_variant(3);
+
+    CHECK(plain.fingerprint == disabled.fingerprint);
+    CHECK(plain.fingerprint == zero_prob.fingerprint);
+    CHECK(plain.fingerprint == capped.fingerprint);
+    CHECK(plain.fires == 0);
+    CHECK(disabled.fires == 0);
+    CHECK(zero_prob.fires == 0);
+    CHECK(capped.fires == 1);
+
+    std::cout << "[PASS] test_evaluated_inactive_failpoint_preserves_trace_fingerprint\n";
+}
+
 int main() {
     test_unbound_unregistered_disabled_and_zero_probability();
     test_probability_one_and_max_fires_cap();
@@ -350,6 +407,7 @@ int main() {
     test_cross_thread_destruction_is_memory_safe();
     test_multithreaded_campaign_is_deterministic();
     test_unused_failpoint_does_not_alter_trace_fingerprint();
-    std::cout << "tests/test_failpoint.cpp: 12 tests passed.\n";
+    test_evaluated_inactive_failpoint_preserves_trace_fingerprint();
+    std::cout << "tests/test_failpoint.cpp: 13 tests passed.\n";
     return 0;
 }
