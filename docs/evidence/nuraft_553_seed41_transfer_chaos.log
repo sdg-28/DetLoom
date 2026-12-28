@@ -1,0 +1,20 @@
+=== DetLoom Real-World DST Showcase: Unmodified eBay/NuRaft ===
+  Mode: transfer-chaos | Nodes: 5 | max_append_size: 100 | Seeds: 41..41 | Threads: 1
+  Completed 1 seeds: 0 passed, 1 failed
+  Reconfig events  : added=1 | removed=1
+  Linearizability  : puts=7 | gets=12 | cas=8
+  Transfer events  : yield=2 | request=0 | set_priority=0
+
+[INVARIANT VIOLATION IN SIMULATION]
+  Failing seed : 41
+  Failed at    : 1167.91 ms (virtual time)
+  Fingerprint  : 0xd899bf2ed8476882
+  Violation    : RaftStateMachineSafety: State Machine Safety violated at log_idx=25: node n4 committed 'CAS:k0:cas2_4:cas2_6' (term 3 @ 970.452ms), but node n3 committed 'GET:k0' (term 4 @ 1167.91ms)
+  Replay check : 0xd899bf2ed8476882 [REPLAY MATCH]
+
+[SHRINKING FAULT SCHEDULE WITH ddmin...]
+  Reduced faults: 12 -> 2 events (12 ddmin trials)
+  Minimal violation @ 1124.19ms: RaftStateMachineSafety: State Machine Safety violated at log_idx=29: node n4 committed 'CAS:k0:cas2_3:cas2_6' (term 2 @ 979.263ms), but node n3 committed 'GET:k1' (term 3 @ 1124.19ms)
+  Minimal fault schedule:
+  [0] 441.00ms partition_group {n1} | {n2,n4,n5,n3}
+  [1] 932.00ms partition_group {n2,n4} | {n1,n5,n3}
