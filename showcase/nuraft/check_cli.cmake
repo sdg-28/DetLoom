@@ -1,11 +1,7 @@
-function(check_cli expected pattern)
-    execute_process(COMMAND "${DEMO}" ${ARGN}
-        RESULT_VARIABLE code OUTPUT_VARIABLE out ERROR_VARIABLE err TIMEOUT 30)
-    if(NOT "${code}" STREQUAL "${expected}" OR NOT "${out}${err}" MATCHES "${pattern}")
-        message(FATAL_ERROR "Unexpected result for ${ARGN} (exit ${code})\n${out}\n${err}")
-    endif()
-    set(output "${out}" PARENT_SCOPE)
-endfunction()
+include(${CMAKE_CURRENT_LIST_DIR}/../../cmake/DetLoomCliCheck.cmake)
+macro(check_cli expected pattern)
+    detloom_check_cli(output "${DEMO}" 30 "${expected}" "${pattern}" ${ARGN})
+endmacro()
 
 check_cli(2 "Invalid" --mode typo)
 check_cli(2 "Invalid" --seed 10bad)

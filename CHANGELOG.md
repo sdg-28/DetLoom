@@ -4,6 +4,17 @@ All notable changes to **DetLoom** are documented here.
 
 ## [Unreleased] — 2026-12-28
 
+### Repository Slimming — No Public API / CLI / Fingerprint Changes
+- **Baseline (HEAD `37c84ef`):** 77 tracked text files / 23,308 LF-normalized lines / 1,050,491 bytes; clean Release core (`-DDETLOOM_WERROR=ON`) 35 targets, CTest **10/10**; showcase CTest **16/16** (NuRaft + LevelDB + core) and **13/13** (SQLite + core).
+- **Shared code extraction:** added `showcase/common/cli_helpers.hpp` (strict integer parsing + KV diff summary), deduplicating `showcase/leveldb/crash_fuzz.cpp`, `showcase/sqlite/sqlite_crash_fuzz.cpp`, and `showcase/nuraft/nuraft_dst_showcase.cpp`; added `cmake/DetLoomCliCheck.cmake` and reduced the four `check_cli.cmake` harnesses (`tests/`, `showcase/{leveldb,nuraft,sqlite}/`) to thin macros preserving timeouts, exit-code/trace assertions, and output variables.
+- **Docs information architecture:** merged the duplicated 2026-12-25 `eBay/NuRaft#695` / `framed_storage` / membership-chaos entry in `docs/HANDOVER.md` without dropping unique facts, marked the `v2.3.0`/`v2.3.1` headings as pre-v1.0 session labels, and refreshed the SQLite upstream status recheck in `docs/UPSTREAM_SQLITE_WAL_CHECKPOINT_BUG.md`.
+- **After (code/build files only, excluding docs):** 66 files / 21,626 lines (-37, -0.17%) / 853,556 bytes (-1,399, -0.16%); **full tracked text tree incl. docs:** 79 files / 23,283 lines (-25, -0.11%) / 1,052,321 bytes (+1,830, +0.17%, audit/status docs additions outweigh code trims). Core library and executables byte-size unchanged; showcase runner binaries +969 to +1,314 bytes from shared-header metadata; local disk cleanup removed 7 obsolete gitignored build directories (-259.4 MB) while retaining baseline/regression evidence.
+- **Regression after slimming:** core clean build Werror, CTest **10/10**; NuRaft + LevelDB showcase CTest **16/16**; SQLite showcase CTest **13/13**; `failpoint_demo`, NuRaft Seed 10, LevelDB Seed 1, and SQLite Seed 1 outputs match baseline exactly (`0xddb758877252ab49` for `failpoint_demo`; NuRaft CLI replay fingerprints included in CTest).
+
+### Upstream Follow-Up Recheck — 2026-12-28
+- **SQLite Bug Forum thread `db14d43b0e38`:** still `Awaiting Moderator Approval`, 0 replies, no duplicate report; no public follow-up possible while moderation is pending.
+- **`eBay/NuRaft#695` / PR `#699` / `#553`:** unchanged since previous check — `#695` Open (2 comments, no maintainer reply), `#699` Open/mergeable/blocked with 2 commits and 0 reviews/check-runs, `#553` 4 comments with our evidence comment visible and no maintainer reply; no new external action required.
+
 ### Upstream Bug Report — SQLite `wal_checkpoint` after fresh WAL switch
 - **Reported to official SQLite Bug Forum:** [thread `db14d43b0e38`](https://sqlite.org/bugs/forumpost/db14d43b0e38de4c10c87e5b4c236c560d9b006d879d34073ecf92c7403b7f17) (2026-12-28 07:49 UTC, anonymous guest post; state `Awaiting Moderator Approval`). Self-contained Markdown report with 3-line SQL repro, root cause, C API control, and disclosed environment (Windows x64, official 3.55.0 CLI + MinGW GCC 15.2.0; Linux/MSVC not tested).
 - **Evidence strengthened:** added `PRAGMA wal_checkpoint(NOOP)` to `showcase/sqlite/native_wal_checkpoint_repro.cpp` (8/8 `SQLITE_LOCKED` trigger/mode cases + single-DB self-block vs C API control); verified all five modes with the official SQLite 3.55.0 Windows CLI on a fresh DB; CTest passes.

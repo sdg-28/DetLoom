@@ -1,11 +1,7 @@
-function(check_demo exe expected_code pattern)
-    execute_process(COMMAND "${exe}" ${ARGN}
-        RESULT_VARIABLE code OUTPUT_VARIABLE out ERROR_VARIABLE err TIMEOUT 60)
-    if(NOT "${code}" STREQUAL "${expected_code}" OR NOT "${out}${err}" MATCHES "${pattern}")
-        message(FATAL_ERROR "Unexpected result for ${ARGN} (exit ${code})\n${out}\n${err}")
-    endif()
-    set(demo_output "${out}" PARENT_SCOPE)
-endfunction()
+include(${CMAKE_CURRENT_LIST_DIR}/../cmake/DetLoomCliCheck.cmake)
+macro(check_demo exe expected_code pattern)
+    detloom_check_cli(demo_output "${exe}" 60 "${expected_code}" "${pattern}" ${ARGN})
+endmacro()
 
 check_demo("${DEMO}" 2 "Usage" --seeds 0)
 check_demo("${DEMO}" 2 "Usage" --seeds 10bad)

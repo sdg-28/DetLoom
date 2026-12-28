@@ -1,7 +1,7 @@
 #include "nuraft_detloom_adapter.hpp"
+#include "../common/cli_helpers.hpp"
 #include "detloom/linearizability.hpp"
 
-#include <charconv>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -18,6 +18,7 @@
 
 using namespace detloom;
 using namespace detloom_nuraft;
+using detloom::showcase::parse_int_strict;
 
 namespace {
 
@@ -61,20 +62,6 @@ void print_usage(const char* prog) {
         << "  --expect-bug                         Exit 0 if a Raft safety violation is reproduced\n"
         << "  --verbose                            Print NuRaft INFO/WARN logs to stderr\n"
         << "  -h, --help                           Show this help\n";
-}
-
-template <typename T>
-bool parse_int_strict(std::string_view sv, T& out) {
-    if (sv.empty()) return false;
-    T parsed = 0;
-    const char* begin = sv.data();
-    const char* end = sv.data() + sv.size();
-    auto res = std::from_chars(begin, end, parsed);
-    if (res.ec != std::errc{} || res.ptr != end) {
-        return false;
-    }
-    out = parsed;
-    return true;
 }
 
 bool parse_rate_strict(std::string_view sv, double& out) {

@@ -5,6 +5,7 @@
 - **Reported:** 2026-12-28 07:49 UTC to the official [SQLite Bug Forum](https://sqlite.org/bugs/forum) via anonymous guest post (no account/email required; confirmation requires a second click within the 3-tick confirmer window).
 - **Thread URL:** https://sqlite.org/bugs/forumpost/db14d43b0e38de4c10c87e5b4c236c560d9b006d879d34073ecf92c7403b7f17
 - **Current state at reporting time:** `Awaiting Moderator Approval` (body hidden from public view until approved; no duplicate found in bugs-forum search before posting).
+- **Latest recheck (2026-12-28):** still `Awaiting Moderator Approval` with 0 replies and no duplicate report; no external follow-up action taken while moderation is pending.
 - **Report language:** English Markdown, self-contained minimal SQL + C API control + root-cause analysis; environment and untested platforms disclosed (Windows x64, official prebuilt 3.55.0 CLI, MinGW GCC 15.2.0 build; Linux/MSVC-built amalgamation not tested).
 
 ## Summary

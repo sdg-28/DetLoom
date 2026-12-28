@@ -1,4 +1,5 @@
 #include "sqlite_vfs.hpp"
+#include "../common/cli_helpers.hpp"
 
 #include "detloom/chaos.hpp"
 #include "detloom/rng.hpp"
@@ -6,7 +7,6 @@
 #include "detloom/trace.hpp"
 
 #include <algorithm>
-#include <charconv>
 #include <cstdint>
 #include <cstdlib>
 #include <iomanip>
@@ -30,6 +30,8 @@ using detloom::Sim;
 using detloom::TimePoint;
 using detloom::TraceKind;
 using detloom::VirtualDisk;
+using detloom::showcase::parse_int_strict;
+using detloom::showcase::summarize_diff;
 
 struct FuzzOptions {
     std::string mode = "fuzz";       // "fuzz" | "replay" | "missing-sync" | "wal-mvcc" | "pragma-chaos"
@@ -55,18 +57,6 @@ void print_usage(const char* prog) {
         << "  --trace-out <path.jsonl>           Export JSONL trace\n"
         << "  --expect-bug                       Exit 0 if SqliteCrashViolation occurs\n"
         << "  -h, --help                         Show this help\n";
-}
-
-template <typename T>
-bool parse_int_strict(std::string_view sv, T& out) {
-    if (sv.empty()) return false;
-    T parsed = 0;
-    const char* begin = sv.data();
-    const char* end = sv.data() + sv.size();
-    auto res = std::from_chars(begin, end, parsed);
-    if (res.ec != std::errc{} || res.ptr != end) return false;
-    out = parsed;
-    return true;
 }
 
 bool parse_args(int argc, char** argv, FuzzOptions& opt) {
@@ -441,26 +431,6 @@ std::pair<std::optional<std::string>, KvMap> read_all_kv(sqlite3* db) {
         return {std::string("SELECT step/finalize error: ") + sqlite3_errmsg(db), {}};
     }
     return {std::nullopt, std::move(out)};
-}
-
-std::string summarize_diff(const KvMap& expected, const KvMap& actual) {
-    std::ostringstream oss;
-    size_t shown = 0;
-    for (const auto& [k, v] : expected) {
-        auto it = actual.find(k);
-        if (it == actual.end()) {
-            if (shown++ < 4) oss << "missing(" << k << ") ";
-        } else if (it->second != v) {
-            if (shown++ < 4) oss << "mismatch(" << k << ": exp_len=" << v.size()
-                                 << ", act_len=" << it->second.size() << ") ";
-        }
-    }
-    for (const auto& [k, v] : actual) {
-        if (!expected.contains(k)) {
-            if (shown++ < 4) oss << "extra(" << k << ", len=" << v.size() << ") ";
-        }
-    }
-    return oss.str();
 }
 
 struct MidCommitCut {
