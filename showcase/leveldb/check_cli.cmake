@@ -56,3 +56,89 @@ if(NOT output MATCHES "mvcc_snapshots=[1-9]" OR NOT output MATCHES "mvcc_checks=
    NOT output MATCHES "compactions=[1-9]")
     message(FATAL_ERROR "Expected non-zero LevelDB snapshot-mvcc coverage:\n${output}")
 endif()
+
+# --- compaction-failpoint: background worker SSTable write failpoint ---
+check_cli(2 "Invalid --failpoint value" --failpoint :)
+check_cli(2 "Invalid --failpoint value" --failpoint leveldb.compaction.write:1.5)
+check_cli(2 "Invalid --failpoint value" --failpoint leveldb.compaction.write:nan)
+check_cli(2 "Invalid --failpoint value" --failpoint leveldb.compaction.write:0,5)
+check_cli(2 "Invalid --failpoint value" --failpoint leveldb.compaction.write:0x1p-1)
+check_cli(2 "Invalid --failpoint value" --failpoint leveldb.compaction.write:inf)
+check_cli(2 "Invalid --failpoint value" --failpoint leveldb.compaction.write:1.0abc)
+check_cli(2 "Invalid --failpoint value" --failpoint "leveldb.compaction.write: 0.5")
+check_cli(2 "Invalid --failpoint value" --failpoint "leveldb.compaction.write:0.5 ")
+check_cli(2 "Invalid --failpoint value" --failpoint leveldb.compaction.write:-0.5)
+check_cli(2 "Invalid --failpoint value" --failpoint leveldb.compaction.write:+.5)
+check_cli(2 "Invalid --failpoint value" --failpoint leveldb.compaction.write:1e+)
+check_cli(2 "Invalid --failpoint value" --failpoint leveldb.compaction.write:1e-)
+check_cli(2 "Invalid --failpoint value" --failpoint leveldb.compaction.write:0.5:abc)
+check_cli(2 "Duplicate --failpoint name" --mode compaction-failpoint
+    --failpoint leveldb.compaction.write --failpoint leveldb.compaction.write)
+check_cli(2 "Unknown or incomplete argument" --mode compaction-failpoint --failpoint)
+check_cli(2 "Invalid --failpoint" --mode replay --seed 1 --ops 24
+    --failpoint leveldb.compaction.write)
+
+# Bounded max_fires=1: worker compaction append fails -> DB rejects probes ->
+# crash image recovers the synced baseline -> capped retry compaction succeeds.
+check_cli(0 "REPLAY MATCH" --mode compaction-failpoint --seed 1
+    --failpoint leveldb.compaction.write:1.0:1)
+foreach(field IN ITEMS "Failpoints fired: leveldb\\.compaction\\.write=1" "Failpoint aborts: 1"
+                       "Retry successes: 1" "Compactions: 2" "Crashes: 1" "Status: PASSED")
+    if(NOT output MATCHES "${field}")
+        message(FATAL_ERROR "Missing '${field}' in compaction-failpoint output:\n${output}")
+    endif()
+endforeach()
+
+# Default-off, probability-0, and unknown names remain honest (unknown -> INCONCLUSIVE).
+check_cli(0 "Status: PASSED" --mode compaction-failpoint --seed 1)
+if(NOT output MATCHES "Failpoint aborts: 0" OR NOT output MATCHES "Retry successes: 0" OR
+   NOT output MATCHES "Compactions: 1" OR NOT output MATCHES "Crashes: 0")
+    message(FATAL_ERROR "Expected clean default-off compaction scenario:\n${output}")
+endif()
+check_cli(0 "Status: PASSED" --mode compaction-failpoint --seed 1
+    --failpoint leveldb.compaction.write:0)
+if(NOT output MATCHES "Failpoints fired: leveldb\\.compaction\\.write=0")
+    message(FATAL_ERROR "Expected zero fires with probability 0:\n${output}")
+endif()
+check_cli(1 "INCONCLUSIVE" --mode compaction-failpoint --seed 1
+    --failpoint leveldb.compaction.typo:1.0:1)
+if(NOT output MATCHES "Failpoints fired: leveldb\\.compaction\\.typo=0")
+    message(FATAL_ERROR "Expected zero fires for unknown failpoint name:\n${output}")
+endif()
+# Unlimited max_fires (0) stays armed on the retry compaction: INCONCLUSIVE, not a false
+# pass and not a spurious crash-consistency violation.
+check_cli(1 "INCONCLUSIVE" --mode compaction-failpoint --seed 1
+    --failpoint leveldb.compaction.write:1.0:0)
+if(NOT output MATCHES "Failpoint aborts: 1" OR NOT output MATCHES "Retry successes: 0" OR
+   NOT output MATCHES "leveldb\\.compaction\\.write=2")
+    message(FATAL_ERROR "Expected single abort then armed retry on unlimited failpoint:\n${output}")
+endif()
+# Scientific notation is parsed locale-independently and can arm the real failpoint.
+check_cli(0 "Status: PASSED" --mode compaction-failpoint --seed 1
+    --failpoint leveldb.compaction.write:1e0:1)
+if(NOT output MATCHES "Failpoints fired: leveldb\\.compaction\\.write=1" OR
+   NOT output MATCHES "Failpoint aborts: 1" OR NOT output MATCHES "Retry successes: 1")
+    message(FATAL_ERROR "Expected scientific-notation probability to fire once:\n${output}")
+endif()
+
+set(trace "${CMAKE_CURRENT_BINARY_DIR}/leveldb-compaction-failpoint.jsonl")
+file(REMOVE "${trace}")
+check_cli(0 "REPLAY MATCH" --mode compaction-failpoint --seed 1
+    --failpoint leveldb.compaction.write:1.0:1 --trace-out "${trace}")
+file(STRINGS "${trace}" events)
+if(NOT events)
+    message(FATAL_ERROR "Expected non-empty compaction-failpoint trace")
+endif()
+file(STRINGS "${trace}" failnotes REGEX "\"kind\":\"note\",\"actor\":\"failpoint_io\"")
+file(STRINGS "${trace}" crashes REGEX "\"kind\":\"host_crash\"")
+file(STRINGS "${trace}" restarts REGEX "\"kind\":\"host_restart\"")
+if(NOT failnotes OR NOT crashes OR NOT restarts)
+    message(FATAL_ERROR "Missing failpoint/host_crash/host_restart events in trace:\n${trace}")
+endif()
+list(LENGTH failnotes n_notes)
+list(GET failnotes 0 first_note)
+list(GET failnotes -1 last_note)
+if(NOT first_note MATCHES "compaction_failpoint_error=" OR NOT last_note MATCHES "retry_succeeded")
+    message(FATAL_ERROR "Unexpected failpoint_io notes: first=${first_note} last=${last_note}")
+endif()
+file(REMOVE "${trace}")

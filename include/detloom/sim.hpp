@@ -174,9 +174,18 @@ public:
     // touches root_rng().
     FailpointRegistry& failpoints() noexcept { return failpoints_; }
     void set_failpoint(std::string_view name, FailpointConfig cfg) {
+        std::lock_guard<std::mutex> lock(failpoint_binding_->mutex);
         failpoints_.configure(name, cfg);
     }
-    void clear_failpoints() { failpoints_.clear(); }
+    void clear_failpoints() {
+        std::lock_guard<std::mutex> lock(failpoint_binding_->mutex);
+        failpoints_.clear();
+    }
+
+    // Bind the calling OS thread to this Sim's failpoint state for the duration of
+    // the returned RAII guard. Intended for SUT-owned auxiliary threads (e.g. a
+    // background compaction worker); see FailpointThreadBinding for the contract.
+    FailpointThreadBinding bind_failpoints_to_current_thread();
 
     // Schedule an external chaos/control action at a specific virtual time offset.
     void schedule_after(Duration delay, std::function<void()> fn) {
@@ -227,6 +236,7 @@ public:
 
 private:
     friend class HostContext;
+    friend class FailpointThreadBinding;
 
     struct HostEntry {
         std::string name;
@@ -267,6 +277,7 @@ private:
     std::optional<std::string> inconclusive_;
     std::map<std::string, uint64_t> coverage_counts_;
     std::set<std::string> expected_sometimes_;
+    mutable std::mutex coverage_mutex_;
     std::shared_ptr<failpoint_detail::BindingState> failpoint_binding_;
 
     static void failpoint_mark_reached(void* handle, std::string_view event);

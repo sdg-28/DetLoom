@@ -1,5 +1,6 @@
 #include "disk_env.hpp"
 #include "../common/cli_helpers.hpp"
+#include "../common/failpoint_cli.hpp"
 
 #include "detloom/chaos.hpp"
 #include "detloom/rng.hpp"
@@ -36,28 +37,35 @@ using detloom::TraceKind;
 using detloom::showcase::parse_int_strict;
 using detloom::showcase::summarize_diff;
 using detloom::VirtualDisk;
+namespace showcase = detloom::showcase;
 
 struct FuzzOptions {
-    std::string mode = "fuzz"; // "fuzz" | "replay" | "missing-wal-sync" | "missing-dir-sync" | "snapshot-mvcc"
+    std::string mode = "fuzz"; // "fuzz" | "replay" | "missing-wal-sync" | "missing-dir-sync" | "snapshot-mvcc" | "compaction-failpoint"
     uint64_t seed_start = 1;
     uint64_t num_seeds = 25;
     size_t num_ops = 36;
     bool shrink = true;
     bool expect_bug = false;
     std::string trace_out;
+    std::vector<showcase::FailpointCliSpec> failpoints;
 };
 
 void print_usage(const char* prog) {
     std::cout
         << "DetLoom LevelDB Automated Crash-Consistency Fuzzer (Unmodified google/leveldb 1.23)\n\n"
         << "Usage: " << prog << " [options]\n"
-        << "  --mode <fuzz|replay|missing-wal-sync|missing-dir-sync|snapshot-mvcc>  Mode (default: fuzz)\n"
+        << "  --mode <fuzz|replay|missing-wal-sync|missing-dir-sync|snapshot-mvcc|compaction-failpoint>\n"
+        << "                                                          Mode (default: fuzz)\n"
         << "  --seed <N>                                              Start/replay seed (default: 1)\n"
         << "  --seeds <N>                                             Number of seeds (default: 25)\n"
         << "  --ops <N>                                               Operations per seed (default: 36)\n"
         << "  --no-shrink                                             Skip ddmin workload shrinking\n"
         << "  --trace-out <path.jsonl>                                Export JSONL trace\n"
         << "  --expect-bug                                            Exit 0 if CrashConsistencyViolation occurs\n"
+        << "  --failpoint <name[:prob[:max_fires]]>                   Inject a bounded code-internal failpoint\n"
+        << "                                                          (repeatable; compaction-failpoint mode only;\n"
+        << "                                                          default prob=1, max_fires=1, 0=unlimited;\n"
+        << "                                                          LevelDB point: leveldb.compaction.write)\n"
         << "  -h, --help                                              Show this help\n";
 }
 
@@ -76,11 +84,25 @@ bool parse_args(int argc, char** argv, FuzzOptions& opt) {
         } else if (arg == "--mode" && next_val(val)) {
             if (val != "fuzz" && val != "replay" &&
                 val != "missing-wal-sync" && val != "missing-dir-sync" &&
-                val != "snapshot-mvcc") {
+                val != "snapshot-mvcc" && val != "compaction-failpoint") {
                 std::cerr << "Invalid --mode: " << val << "\n";
                 return false;
             }
             opt.mode = std::string(val);
+        } else if (arg == "--failpoint" && next_val(val)) {
+            showcase::FailpointCliSpec spec;
+            std::string err;
+            if (!showcase::parse_failpoint_spec(val, spec, err)) {
+                std::cerr << "Invalid --failpoint value: " << val << " (" << err << ")\n";
+                return false;
+            }
+            for (const auto& existing : opt.failpoints) {
+                if (existing.name == spec.name) {
+                    std::cerr << "Duplicate --failpoint name: " << spec.name << "\n";
+                    return false;
+                }
+            }
+            opt.failpoints.push_back(std::move(spec));
         } else if (arg == "--seed" && next_val(val)) {
             if (!parse_int_strict(val, opt.seed_start)) {
                 std::cerr << "Invalid --seed value: " << val << "\n";
@@ -115,6 +137,10 @@ bool parse_args(int argc, char** argv, FuzzOptions& opt) {
     }
     if (opt.num_seeds - 1 > std::numeric_limits<uint64_t>::max() - opt.seed_start) {
         std::cerr << "Invalid seed range overflow\n";
+        return false;
+    }
+    if (!opt.failpoints.empty() && opt.mode != "compaction-failpoint") {
+        std::cerr << "Invalid --failpoint: only supported with --mode compaction-failpoint\n";
         return false;
     }
     return true;
@@ -343,8 +369,11 @@ struct RunOutcome {
     uint64_t unsynced_rollbacks = 0;
     uint64_t mvcc_snapshots = 0;
     uint64_t mvcc_checks = 0;
+    uint64_t failpoint_aborts = 0;
+    uint64_t failpoint_retries = 0;
     uint64_t trace_events = 0;
     uint64_t trace_fingerprint = 0;
+    std::map<std::string, uint64_t> failpoint_fires;
 
     bool matches_outcome(const RunOutcome& o) const noexcept {
         return ok == o.ok && inconclusive == o.inconclusive && violation == o.violation &&
@@ -353,7 +382,9 @@ struct RunOutcome {
                compactions == o.compactions && torn_wals == o.torn_wals &&
                op_seq_cuts_tested == o.op_seq_cuts_tested &&
                unsynced_rollbacks == o.unsynced_rollbacks &&
-               mvcc_snapshots == o.mvcc_snapshots && mvcc_checks == o.mvcc_checks;
+               mvcc_snapshots == o.mvcc_snapshots && mvcc_checks == o.mvcc_checks &&
+               failpoint_aborts == o.failpoint_aborts && failpoint_retries == o.failpoint_retries &&
+               failpoint_fires == o.failpoint_fires;
     }
 };
 
@@ -361,12 +392,14 @@ RunOutcome execute_workload(uint64_t seed,
                             const std::vector<WorkloadOp>& ops,
                             const std::string& mode,
                             bool record_trace,
-                            const std::string& trace_out_path = {}) {
+                            const std::string& trace_out_path = {},
+                            const std::vector<showcase::FailpointCliSpec>& failpoints = {}) {
     RunOutcome out;
     Sim sim(seed, record_trace);
     const bool omit_wal_sync = (mode == "missing-wal-sync");
     const bool durable_metadata = (mode != "missing-dir-sync");
     const bool snapshot_mvcc = (mode == "snapshot-mvcc");
+    const bool compaction_failpoint = (mode == "compaction-failpoint");
 
     sim.trace().record(TimePoint::epoch(), TraceKind::SimStart, "leveldb", {},
                        "seed=" + std::to_string(seed) + " mode=" + mode);
@@ -392,7 +425,7 @@ RunOutcome execute_workload(uint64_t seed,
         return {std::unique_ptr<DB>(raw), s};
     };
 
-    auto disk_env = std::make_unique<DiskEnv>(*live_disk);
+    auto disk_env = std::make_unique<DiskEnv>(*live_disk, &sim);
     disk_env->omit_wal_sync = omit_wal_sync;
     disk_env->durable_metadata = durable_metadata;
 
@@ -490,13 +523,13 @@ RunOutcome execute_workload(uint64_t seed,
         DiskEnv* active_env = nullptr;
         if (advance_live) {
             live_disk = std::make_unique<VirtualDisk>(crashed_disk);
-            disk_env = std::make_unique<DiskEnv>(*live_disk);
+            disk_env = std::make_unique<DiskEnv>(*live_disk, &sim);
             disk_env->omit_wal_sync = omit_wal_sync;
             disk_env->durable_metadata = durable_metadata;
             attach_cut_observer(*disk_env);
             active_env = disk_env.get();
         } else {
-            local_env = std::make_unique<DiskEnv>(crashed_disk);
+            local_env = std::make_unique<DiskEnv>(crashed_disk, &sim);
             local_env->omit_wal_sync = omit_wal_sync;
             local_env->durable_metadata = durable_metadata;
             active_env = local_env.get();
@@ -567,6 +600,225 @@ RunOutcome execute_workload(uint64_t seed,
         }
         return true;
     };
+
+    // --mode compaction-failpoint: exercise a real recoverable LevelDB background
+    // compaction I/O error branch. LevelDB writes .ldb SSTables on DiskEnv's worker
+    // thread; DiskEnv binds that thread to Sim's failpoint state (FailpointThreadBinding).
+    // The Writer::Append path evaluates DETLOOM_FAILPOINT("leveldb.compaction.write")
+    // and returns IOError when it fires. LevelDB records the background error, rejects
+    // subsequent writes, and recovers the previously synced key from WAL on reopen;
+    // a capped failpoint then lets the retried compaction succeed.
+    if (compaction_failpoint) {
+        constexpr const char* kCompactionPoint = "leveldb.compaction.write";
+        const KvMap baseline_kv{{"k0", "v0"}};
+
+        auto finish = [&]() -> RunOutcome {
+            out.trace_events = sim.trace().event_count();
+            out.trace_fingerprint = sim.trace().fingerprint();
+            for (const auto& spec : failpoints) {
+                out.failpoint_fires[spec.name] = sim.failpoints().fires(spec.name);
+            }
+            if (!trace_out_path.empty() && !sim.trace().write_jsonl(trace_out_path)) {
+                out.ok = false;
+                out.violation = "IoWriteError: Failed to write JSONL trace to: " + trace_out_path;
+            }
+            return out;
+        };
+        auto fail_scenario = [&](size_t step, const std::string& msg,
+                                 bool record_invariant) -> RunOutcome {
+            out.ok = false;
+            out.failed_step = step;
+            out.violation = msg;
+            if (record_invariant) {
+                sim.trace().record(TimePoint::epoch() +
+                                       Duration::milliseconds(static_cast<int64_t>(step + 1)),
+                                   TraceKind::InvariantFail, "CrashConsistencyViolation",
+                                   "compaction_failpoint", msg);
+            }
+            return finish();
+        };
+        auto step_time = [](int64_t ms) {
+            return TimePoint::epoch() + Duration::milliseconds(ms);
+        };
+        auto write_synced = [&](const std::string& key, const std::string& value) -> Status {
+            WriteOptions wo;
+            wo.sync = true;
+            Status s = db->Put(wo, key, value);
+            disk_env->drain();
+            return s;
+        };
+        uint64_t ldb_appends_ok = 0;
+        auto arm_observer = [&]() {
+            disk_env->observe = [&](std::string_view op, const std::string& path,
+                                    const VirtualDisk&) {
+                if (op == "append" && path.ends_with(".ldb")) ++ldb_appends_ok;
+            };
+        };
+        auto read_kv_or_fail = [&](size_t step, const std::string& label,
+                                   KvMap* actual) -> std::optional<RunOutcome> {
+            try {
+                *actual = read_full_db(*db);
+            } catch (const std::exception& e) {
+                return fail_scenario(
+                    step, std::string("CrashConsistencyViolation: ") + label +
+                              " read error: " + e.what(), true);
+            }
+            return std::nullopt;
+        };
+
+        // 1) Durable baseline before arming any failpoint.
+        sim.trace().record(step_time(1), TraceKind::Note, "workload", {},
+                           "step=0 baseline_put(k0, sync=true)");
+        if (Status ws = write_synced("k0", "v0"); !ws.ok()) {
+            return fail_scenario(0, "AdapterError: baseline Put(k0) failed: " + ws.ToString(), false);
+        }
+        ++out.synced_writes;
+
+        // 2) Arm failpoints only after the baseline write so only compaction I/O can hit them.
+        for (const auto& spec : failpoints) {
+            sim.set_failpoint(spec.name, showcase::to_failpoint_config(spec));
+            if (spec.probability > 0.0) {
+                sim.expect_sometimes("failpoint:" + spec.name);
+            }
+        }
+        arm_observer();
+
+        // 3) Force a memtable flush/compaction to an SSTable on the bound worker thread.
+        sim.trace().record(step_time(2), TraceKind::Note, "workload", {},
+                           "step=1 compact_range()");
+        db->CompactRange(nullptr, nullptr);
+        disk_env->drain();
+        ++out.compactions;
+
+        const uint64_t initial_fires = sim.failpoints().fires(kCompactionPoint);
+        if (initial_fires > 0) {
+            ++out.failpoint_aborts;
+            sim.trace().record(step_time(3), TraceKind::Note, "failpoint_io", {},
+                               "attempt=0 compaction_failpoint_error=InjectedSSTWriteIOError");
+            // A compaction write error becomes LevelDB's sticky background error; a new
+            // write probe must fail and must not silently succeed or mutate the DB.
+            Status probe = db->Put(WriteOptions(), "probe", "must-not-commit");
+            disk_env->drain();
+            if (probe.ok() || !probe.IsIOError()) {
+                return fail_scenario(
+                    1, "CrashConsistencyViolation: DB did not reject a write with IOError "
+                       "after injected compaction SST IOError (probe status: " +
+                           probe.ToString() + ")", true);
+            }
+            sim.trace().record(step_time(4), TraceKind::Note, "failpoint_io", {},
+                               "write_probe_rejected=1");
+
+            // Release the failed DB/env, capture a crash image, and recover on a fresh env.
+            db.reset();
+            disk_env->drain();
+            VirtualDisk crashed_disk = disk_env->snapshot();
+            disk_env.reset();
+            DiskFaultConfig fcfg;
+            fcfg.torn_write_rate = 1.0;
+            fcfg.crash_reorder_rate = 0.5;
+            crashed_disk.set_fault_config(fcfg);
+            const uint64_t prev_torn = crashed_disk.stats().torn_writes;
+            crashed_disk.on_host_crash();
+            const uint64_t delta_torn = crashed_disk.stats().torn_writes - prev_torn;
+            if (delta_torn > 0) ++out.torn_wals;
+            ++out.crashes;
+            sim.trace().record(step_time(5), TraceKind::HostCrash, "db",
+                               "after_compaction_failpoint",
+                               "torn=" + std::to_string(delta_torn));
+
+            live_disk = std::make_unique<VirtualDisk>(crashed_disk);
+            disk_env = std::make_unique<DiskEnv>(*live_disk, &sim);
+            disk_env->omit_wal_sync = omit_wal_sync;
+            disk_env->durable_metadata = durable_metadata;
+            auto [reopened, rs] = open_leveldb(*disk_env, /*create=*/false);
+            if (!rs.ok()) {
+                return fail_scenario(
+                    1, "CrashConsistencyViolation: DB::Open after compaction failpoint "
+                       "crash failed: " + rs.ToString(), true);
+            }
+            db = std::move(reopened);
+            KvMap recovered;
+            if (auto rf = read_kv_or_fail(1, "post-recovery", &recovered)) return *rf;
+            if (recovered != baseline_kv) {
+                return fail_scenario(
+                    1, "CrashConsistencyViolation: recovered KV after compaction failpoint "
+                       "mismatch: " + summarize_diff(baseline_kv, recovered), true);
+            }
+            sim.trace().record(step_time(6), TraceKind::HostRestart, "db",
+                               "after_compaction_failpoint", "recovered=baseline_k0");
+
+            // Retry compaction on the fresh env. With a bounded failpoint (e.g. max_fires=1)
+            // the SSTable write must now complete; an unbounded point keeps failing and is
+            // reported as INCONCLUSIVE rather than a false violation.
+            ldb_appends_ok = 0;
+            arm_observer();
+            sim.trace().record(step_time(7), TraceKind::Note, "workload", {},
+                               "step=2 compact_range(retry)");
+            db->CompactRange(nullptr, nullptr);
+            disk_env->drain();
+            ++out.compactions;
+            const uint64_t retry_fires = sim.failpoints().fires(kCompactionPoint);
+            if (ldb_appends_ok == 0) {
+                if (retry_fires > initial_fires) {
+                    out.inconclusive = true;
+                    out.inconclusive_reason =
+                        "compaction failpoint remained armed on retry (use a bounded "
+                        "max_fires such as 1)";
+                    return finish();
+                }
+                return fail_scenario(
+                    2, "CrashConsistencyViolation: retry compaction produced no successful "
+                       ".ldb append after failpoint was exhausted", true);
+            }
+            ++out.failpoint_retries;
+            sim.trace().record(step_time(8), TraceKind::Note, "failpoint_io", {},
+                               "attempt=1 retry_succeeded ldb_appends_ok=" +
+                                   std::to_string(ldb_appends_ok));
+        } else {
+            // Default-off, probability-0, or a non-matching point name: compaction must have
+            // succeeded normally and the DB content must be intact.
+            if (ldb_appends_ok == 0) {
+                return fail_scenario(
+                    1, "AdapterError: compaction produced no .ldb append without an "
+                       "injected failure", false);
+            }
+            KvMap actual;
+            if (auto rf = read_kv_or_fail(1, "post-clean-compaction", &actual)) return *rf;
+            if (actual != baseline_kv) {
+                return fail_scenario(
+                    1, "CrashConsistencyViolation: KV mismatch after clean compaction: " +
+                           summarize_diff(baseline_kv, actual), true);
+            }
+            sim.trace().record(step_time(3), TraceKind::Note, "failpoint_io", {},
+                               "attempt=0 no_failpoint_fired ldb_appends_ok=" +
+                                   std::to_string(ldb_appends_ok));
+        }
+
+        // 4) Common post-scenario write and KV verification.
+        sim.trace().record(step_time(9), TraceKind::Note, "workload", {},
+                           "step=3 put(k1, sync=true)");
+        if (Status ws = write_synced("k1", "v1"); !ws.ok()) {
+            return fail_scenario(3, "AdapterError: Put(k1) failed: " + ws.ToString(), false);
+        }
+        ++out.synced_writes;
+        KvMap expected = baseline_kv;
+        expected["k1"] = "v1";
+        KvMap actual;
+        if (auto rf = read_kv_or_fail(3, "final", &actual)) return *rf;
+        if (actual != expected) {
+            return fail_scenario(
+                3, "CrashConsistencyViolation: final KV mismatch: " +
+                       summarize_diff(expected, actual), true);
+        }
+        auto unmet = sim.unmet_sometimes();
+        if (!unmet.empty()) {
+            out.inconclusive = true;
+            std::string reason = "unmet coverage expectation(s):";
+            for (const auto& name : unmet) reason += " " + name;
+            out.inconclusive_reason = std::move(reason);
+        }
+        return finish();
+    }
 
     for (size_t step = 0; step < ops.size(); ++step) {
         const WorkloadOp& op = ops[step];
@@ -756,6 +1008,56 @@ int main(int argc, char** argv) {
     const bool is_injected_fault =
         (opt.mode == "missing-wal-sync" || opt.mode == "missing-dir-sync");
     const bool missing_dir_sync = (opt.mode == "missing-dir-sync");
+
+    if (opt.mode == "compaction-failpoint") {
+        RunOutcome r1 = execute_workload(opt.seed_start, {}, opt.mode,
+                                         !opt.trace_out.empty(), opt.trace_out,
+                                         opt.failpoints);
+        if (r1.violation.starts_with("IoWriteError:")) {
+            std::cerr << r1.violation << "\n";
+            return 2;
+        }
+        RunOutcome r2 = execute_workload(opt.seed_start, {}, opt.mode, false, {},
+                                         opt.failpoints);
+        const bool matched = r1.matches_outcome(r2) &&
+                             r1.trace_fingerprint == r2.trace_fingerprint;
+
+        std::cout << "=== DetLoom x LevelDB Compaction-Failpoint Scenario (seed="
+                  << opt.seed_start << ") ===\n"
+                  << "  Synced writes: " << r1.synced_writes
+                  << " | Failpoint aborts: " << r1.failpoint_aborts
+                  << " | Retry successes: " << r1.failpoint_retries
+                  << " | Compactions: " << r1.compactions
+                  << " | Crashes: " << r1.crashes
+                  << " | Torn WALs: " << r1.torn_wals << "\n";
+        if (!r1.failpoint_fires.empty()) {
+            std::cout << "  Failpoints fired:";
+            for (const auto& [name, fires] : r1.failpoint_fires) {
+                std::cout << " " << name << "=" << fires;
+            }
+            std::cout << "\n";
+        }
+        std::cout << "  TraceHash     : 0x" << std::hex << r1.trace_fingerprint << std::dec << "\n"
+                  << "  Replay check  : " << (matched ? "[REPLAY MATCH]" : "[REPLAY MISMATCH!]") << "\n";
+        if (!r1.ok) {
+            std::cout << "  VIOLATION @ step " << r1.failed_step << ": " << r1.violation << "\n";
+        } else if (r1.inconclusive) {
+            std::cout << "  Status: INCONCLUSIVE (" << r1.inconclusive_reason << ")\n";
+        } else {
+            std::cout << "  Status: PASSED\n";
+        }
+        if (!opt.trace_out.empty()) {
+            std::cout << "  Wrote JSONL trace to: " << opt.trace_out
+                      << " (" << r1.trace_events << " events)\n";
+        }
+        if (!matched) return 3;
+        if (!r1.ok) {
+            return (opt.expect_bug && r1.violation.starts_with("CrashConsistencyViolation:"))
+                       ? 0 : 1;
+        }
+        if (r1.inconclusive) return 1;
+        return 0;
+    }
 
     if (opt.mode == "replay") {
         auto ops = generate_workload(opt.seed_start, opt.num_ops, false);

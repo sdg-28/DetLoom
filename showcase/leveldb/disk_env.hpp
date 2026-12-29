@@ -1,6 +1,7 @@
 #pragma once
 
 #include "detloom/disk.hpp"
+#include "detloom/failpoint.hpp"
 #include "leveldb/env.h"
 
 #include <algorithm>
@@ -9,6 +10,7 @@
 #include <cstring>
 #include <deque>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <set>
 #include <string>
@@ -51,6 +53,7 @@ class DiskEnv final : public EnvWrapper {
     };
 
     VirtualDisk& disk_;
+    detloom::Sim* sim_ = nullptr; // Optional: bind the worker thread to Sim failpoints.
     std::mutex io_;
     std::set<std::string> locked_paths_;
     uint64_t op_seq_ = 0;
@@ -62,6 +65,14 @@ class DiskEnv final : public EnvWrapper {
     std::thread worker_;
 
     void work() {
+        // LevelDB schedules compaction and memtable flushes on this SUT-owned OS thread.
+        // Bind it to the owning Sim for the worker's lifetime so DETLOOM_FAILPOINT in
+        // disk I/O callbacks evaluates deterministically instead of silently seeing an
+        // unbound thread. The guard is destroyed before the thread exits.
+        std::unique_ptr<detloom::FailpointThreadBinding> fp_binding;
+        if (sim_) {
+            fp_binding = std::make_unique<detloom::FailpointThreadBinding>(*sim_);
+        }
         std::unique_lock lock(queue_mutex_);
         for (;;) {
             changed_.wait(lock, [&] { return stopping_ || !queue_.empty(); });
@@ -84,6 +95,16 @@ class DiskEnv final : public EnvWrapper {
         Writer(DiskEnv& env, std::string path) : env_(env), path_(std::move(path)) {}
         Status Append(const Slice& data) override {
             std::lock_guard lock(env_.io_);
+            // Background SSTable (.ldb) writes run only on this DiskEnv's single
+            // compaction/flush worker thread. Evaluate the failpoint only on that
+            // worker so the point strictly denotes the background compaction write
+            // path and has a single evaluator (deterministic sampling). WAL-recovery
+            // SST flushes executed by LevelDB on the opening thread are not intercepted,
+            // and non-.ldb appends (WAL, MANIFEST) never touch the failpoint registry.
+            if (path_.ends_with(".ldb") && std::this_thread::get_id() == env_.worker_.get_id() &&
+                DETLOOM_FAILPOINT("leveldb.compaction.write")) {
+                return Status::IOError(path_);
+            }
             if (!env_.disk_.append_sync(path_, data.ToString())) return Status::IOError(path_);
             const uint64_t seq = ++env_.op_seq_;
             env_.observe("append", path_, env_.disk_);
@@ -135,8 +156,13 @@ public:
         return op_seq_;
     }
 
-    explicit DiskEnv(VirtualDisk& disk) : EnvWrapper(Env::Default()), disk_(disk),
-        worker_([this] { work(); }) {}
+    // If sim is non-null, it must outlive this DiskEnv constructor (the worker
+    // thread reads the pointer at startup to create a FailpointThreadBinding).
+    // After that binding is constructed, the shared BindingState tolerates Sim
+    // destruction first; normal harness destructs DiskEnv before Sim.
+    explicit DiskEnv(VirtualDisk& disk, detloom::Sim* sim = nullptr)
+        : EnvWrapper(Env::Default()), disk_(disk), sim_(sim),
+          worker_([this] { work(); }) {}
     ~DiskEnv() override {
         drain();
         {

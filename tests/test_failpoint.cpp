@@ -1,9 +1,11 @@
 #include "detloom/sim.hpp"
 
+#include <atomic>
 #include <cmath>
 #include <cstdlib>
 #include <iostream>
 #include <limits>
+#include <memory>
 #include <string>
 #include <thread>
 #include <vector>
@@ -394,6 +396,92 @@ static void test_evaluated_inactive_failpoint_preserves_trace_fingerprint() {
     std::cout << "[PASS] test_evaluated_inactive_failpoint_preserves_trace_fingerprint\n";
 }
 
+static void test_auxiliary_thread_binding_enables_and_unbinds() {
+    Sim sim(600, false);
+    sim.set_failpoint("aux", FailpointConfig{true, 1.0, 1});
+
+    std::thread worker([&] {
+        // Without an explicit binding, an auxiliary OS thread observes failpoints as inactive.
+        CHECK(!failpoint::should_fire("aux"));
+        CHECK(!failpoint::triggered("aux"));
+        CHECK(failpoint::fire_count("aux") == 0);
+        {
+            FailpointThreadBinding binding(sim);
+            CHECK(binding.active());
+            CHECK(failpoint::should_fire("aux"));
+            CHECK(failpoint::triggered("aux"));
+            CHECK(failpoint::fire_count("aux") == 1);
+            // Capped point: further evaluations stay inactive.
+            CHECK(!failpoint::should_fire("aux"));
+        }
+        // After the guard leaves scope, the auxiliary thread is unbound again.
+        CHECK(!failpoint::should_fire("aux"));
+        CHECK(!failpoint::triggered("aux"));
+        CHECK(failpoint::fire_count("aux") == 0);
+    });
+    worker.join();
+
+    CHECK(sim.failpoints().fires("aux") == 1);
+    CHECK(sim.coverage_counts().at("failpoint:aux") == 1);
+
+    std::cout << "[PASS] test_auxiliary_thread_binding_enables_and_unbinds\n";
+}
+
+static void test_auxiliary_binding_outlives_sim_safely() {
+    auto sim = std::make_unique<Sim>(601, false);
+    sim->set_failpoint("aux_expire", FailpointConfig{true, 1.0, 0});
+
+    std::atomic<bool> bound{false};
+    std::atomic<bool> sim_destroyed{false};
+    std::thread worker([&] {
+        auto binding = std::make_unique<FailpointThreadBinding>(*sim);
+        bound.store(true, std::memory_order_release);
+        while (!sim_destroyed.load(std::memory_order_acquire)) {
+            std::this_thread::yield();
+        }
+        // Sim has been destroyed while the guard is still alive: helpers must see an
+        // inactive binding and never touch freed Sim members; guard cleanup stays safe.
+        CHECK(!failpoint::should_fire("aux_expire"));
+        CHECK(!failpoint::triggered("aux_expire"));
+        CHECK(failpoint::fire_count("aux_expire") == 0);
+        binding.reset();
+    });
+    while (!bound.load(std::memory_order_acquire)) {
+        std::this_thread::yield();
+    }
+    sim.reset();
+    sim_destroyed.store(true, std::memory_order_release);
+    worker.join();
+
+    std::cout << "[PASS] test_auxiliary_binding_outlives_sim_safely\n";
+}
+
+static void test_auxiliary_thread_binding_is_deterministic_for_single_worker() {
+    auto run_bound_worker = [](uint64_t seed) {
+        Sim sim(seed, false);
+        sim.set_failpoint("aux_seq", FailpointConfig{true, 0.5, 0});
+        sim.expect_sometimes("failpoint:aux_seq");
+        std::vector<bool> seq;
+        std::thread worker([&] {
+            FailpointThreadBinding binding(sim);
+            for (int i = 0; i < 60; ++i) {
+                seq.push_back(failpoint::should_fire("aux_seq"));
+            }
+        });
+        worker.join();
+        return seq;
+    };
+
+    const auto a = run_bound_worker(602);
+    const auto b = run_bound_worker(602);
+    CHECK(a == b);
+    size_t fires = 0;
+    for (bool v : a) fires += v ? 1 : 0;
+    CHECK(fires > 0 && fires < 60);
+
+    std::cout << "[PASS] test_auxiliary_thread_binding_is_deterministic_for_single_worker\n";
+}
+
 int main() {
     test_unbound_unregistered_disabled_and_zero_probability();
     test_probability_one_and_max_fires_cap();
@@ -408,6 +496,9 @@ int main() {
     test_multithreaded_campaign_is_deterministic();
     test_unused_failpoint_does_not_alter_trace_fingerprint();
     test_evaluated_inactive_failpoint_preserves_trace_fingerprint();
-    std::cout << "tests/test_failpoint.cpp: 13 tests passed.\n";
+    test_auxiliary_thread_binding_enables_and_unbinds();
+    test_auxiliary_binding_outlives_sim_safely();
+    test_auxiliary_thread_binding_is_deterministic_for_single_worker();
+    std::cout << "tests/test_failpoint.cpp: 16 tests passed.\n";
     return 0;
 }

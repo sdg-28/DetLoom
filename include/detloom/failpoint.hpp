@@ -16,11 +16,13 @@
 
 #include "detloom/rng.hpp"
 
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <functional>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -145,7 +147,12 @@ struct BindingState {
     Rng* rng = nullptr;
     void* sim_handle = nullptr;
     MarkReachedFn mark_reached = nullptr;
-    bool alive = true;
+    // Serializes evaluations/queries on this binding and gates Sim-owned raw
+    // pointers. A Sim destructor locks this mutex before clearing `alive`, so an
+    // in-flight evaluation on a bound helper thread either completes before the
+    // Sim is destroyed or observes `alive == false` without touching freed memory.
+    mutable std::mutex mutex;
+    std::atomic<bool> alive{true};
 };
 
 // Per-thread stack of bindings for Sim objects constructed on this thread. The back is
@@ -164,11 +171,61 @@ inline std::shared_ptr<BindingState> current_state() noexcept {
 
 } // namespace failpoint_detail
 
-// Free helpers callable from SUT code running on a simulation thread.
+// RAII binding of the current OS thread to a live Sim's failpoint state.
+//
+// This is the explicit escape hatch for SUT-owned auxiliary OS threads (for
+// example a background compaction worker) that evaluate DETLOOM_FAILPOINT
+// outside the simulator's single-threaded scheduler. Construct the binding once
+// at the top of the worker entry point and destroy it before the thread exits.
+//
+// Contract:
+//   - The constructor pushes the Sim's BindingState onto the current thread's
+//     thread-local stack; the destructor removes that same entry. Nested or
+//     repeated bindings are allowed and unwind in LIFO order.
+//   - The bound thread must not be the only thread responsible for keeping the
+//     Sim alive; if the Sim is destroyed first, subsequent failpoint helpers on
+//     this thread safely see the binding as inactive. The guard itself remains
+//     safe to destroy afterwards.
+//   - Multiple bound threads that evaluate the same Sim's failpoints are
+//     memory-safe (evaluations are serialized per binding), but the order in
+//     which they draw from the shared failpoint RNG depends on OS scheduling.
+//     Determinism is only guaranteed when at most one bound thread evaluates
+//     failpoints at a time (e.g. a single worker drained by the simulation
+//     thread), or when evaluations are disabled / probability 0 / capped.
+//   - Thread-local helpers remain bound until the guard is destroyed; do not
+//     leak a guard past the lifetime of the thread. Destroy the guard on the same
+//     thread that constructed it.
+//   - Configure/clear failpoints on the Sim's own thread while bound workers are
+//     quiescent. Direct registry reads such as sim.failpoints().snapshot()/fires()
+//     and the reference accessors coverage_counts()/expected_sometimes() do not
+//     take the binding lock; read them only after joined/drained bound workers.
+class FailpointThreadBinding {
+public:
+    FailpointThreadBinding() noexcept = default;
+    explicit FailpointThreadBinding(Sim& sim);
+    ~FailpointThreadBinding();
+    FailpointThreadBinding(const FailpointThreadBinding&) = delete;
+    FailpointThreadBinding& operator=(const FailpointThreadBinding&) = delete;
+    FailpointThreadBinding(FailpointThreadBinding&&) = delete;
+    FailpointThreadBinding& operator=(FailpointThreadBinding&&) = delete;
+
+    // True while this guard holds a binding (default-constructed guards are inactive).
+    bool active() const noexcept { return static_cast<bool>(state_); }
+    explicit operator bool() const noexcept { return active(); }
+
+private:
+    friend class Sim;
+    explicit FailpointThreadBinding(std::shared_ptr<failpoint_detail::BindingState> state);
+    std::shared_ptr<failpoint_detail::BindingState> state_;
+};
+
+// Free helpers callable from SUT code running on a simulation thread or on an
+// auxiliary OS thread explicitly bound with FailpointThreadBinding.
 //
 // Lifecycle / threading contract:
 //   - These helpers read/write only the current thread's binding and the active Sim's
-//     own registry. They must be called from the simulation thread that owns the Sim.
+//     own registry. They must be called from the simulation thread that owns the Sim,
+//     or from an auxiliary thread that holds a FailpointThreadBinding for that Sim.
 //   - A Sim should be constructed and destructed on the same thread. The recommended
 //     contract is same-thread construction and destruction.
 //   - Destructing a Sim on another thread is memory-safe but not recommended: the
@@ -182,8 +239,9 @@ inline std::shared_ptr<BindingState> current_state() noexcept {
 //   - After a Sim has been destroyed, its failpoints must not be referenced; helpers
 //     on an expired binding return false / 0 without touching freed memory.
 //   - If the SUT spawns its own OS threads, those threads must route back to a
-//     simulation thread (e.g. via Scheduler::schedule_host_now) before touching a
-//     failpoint; a thread without a live bound Sim observes all failpoints as inactive.
+//     simulation thread (e.g. via Scheduler::schedule_host_now) or explicitly hold a
+//     FailpointThreadBinding for the Sim before touching a failpoint; a thread without
+//     a live bound Sim observes all failpoints as inactive.
 namespace failpoint {
 
 // Evaluate the named failpoint on the active Sim.
@@ -192,25 +250,34 @@ namespace failpoint {
 //   - On a successful fire, the coverage milestone "failpoint:<name>" is recorded.
 inline bool should_fire(std::string_view name) {
     const auto st = failpoint_detail::current_state();
-    if (!st || !st->alive) return false;
+    if (!st) return false;
+    std::lock_guard<std::mutex> lock(st->mutex);
+    if (!st->alive.load(std::memory_order_acquire)) return false;
     if (!st->registry || !st->rng || !st->mark_reached) return false;
-    return st->registry->evaluate(name, *st->rng, [st](std::string_view event) {
+    const bool fired = st->registry->evaluate(name, *st->rng, [st](std::string_view event) {
         st->mark_reached(st->sim_handle, event);
     });
+    // Release the binding lock before touching non-binding state; the callback
+    // above already ran while the lock was held so Sim destruction cannot race it.
+    return fired;
 }
 
 // True iff the named failpoint has fired at least once in the active Sim so far.
 // Read-only: never samples the RNG stream and never changes state.
 inline bool triggered(std::string_view name) {
     const auto st = failpoint_detail::current_state();
-    if (!st || !st->alive || !st->registry) return false;
+    if (!st) return false;
+    std::lock_guard<std::mutex> lock(st->mutex);
+    if (!st->alive.load(std::memory_order_acquire) || !st->registry) return false;
     return st->registry->fires(name) > 0;
 }
 
 // Number of times the named failpoint has fired in the active Sim so far.
 inline uint64_t fire_count(std::string_view name) {
     const auto st = failpoint_detail::current_state();
-    if (!st || !st->alive || !st->registry) return 0;
+    if (!st) return 0;
+    std::lock_guard<std::mutex> lock(st->mutex);
+    if (!st->alive.load(std::memory_order_acquire) || !st->registry) return 0;
     return st->registry->fires(name);
 }
 

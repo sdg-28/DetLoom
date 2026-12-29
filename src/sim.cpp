@@ -423,7 +423,7 @@ Sim::Sim(uint64_t seed, bool record_trace_events)
     failpoint_binding_->rng = &failpoint_rng_;
     failpoint_binding_->sim_handle = this;
     failpoint_binding_->mark_reached = &Sim::failpoint_mark_reached;
-    failpoint_binding_->alive = true;
+    failpoint_binding_->alive.store(true, std::memory_order_release);
     failpoint_detail::g_tl_stack.push_back(failpoint_binding_);
 
     network_.set_on_heal([this]() { tcp_.on_network_heal(); });
@@ -433,8 +433,13 @@ Sim::Sim(uint64_t seed, bool record_trace_events)
 
 Sim::~Sim() {
     // Retract the liveness gate first: helpers on this state now treat it as inactive
-    // without dereferencing the Sim-owned raw pointers.
-    failpoint_binding_->alive = false;
+    // without dereferencing the Sim-owned raw pointers. Taking the binding mutex waits
+    // for any in-flight evaluation on a bound auxiliary thread, so it cannot observe
+    // `alive == true` and then race the destruction of Sim-owned registry/RNG members.
+    {
+        std::lock_guard<std::mutex> lock(failpoint_binding_->mutex);
+        failpoint_binding_->alive.store(false, std::memory_order_release);
+    }
 
     // Remove this entry from the current thread's stack wherever it sits (LIFO or
     // non-LIFO). If the Sim was destructed on another thread, this thread's stack does
@@ -451,6 +456,32 @@ Sim::~Sim() {
 
 void Sim::failpoint_mark_reached(void* handle, std::string_view event) {
     static_cast<Sim*>(handle)->mark_reached(event);
+}
+
+FailpointThreadBinding::FailpointThreadBinding(Sim& sim)
+    : FailpointThreadBinding(sim.failpoint_binding_) {}
+
+FailpointThreadBinding::FailpointThreadBinding(
+    std::shared_ptr<failpoint_detail::BindingState> state)
+    : state_(std::move(state)) {
+    if (state_) {
+        failpoint_detail::g_tl_stack.push_back(state_);
+    }
+}
+
+FailpointThreadBinding::~FailpointThreadBinding() {
+    if (!state_) return;
+    auto& stack = failpoint_detail::g_tl_stack;
+    for (auto it = stack.begin(); it != stack.end(); ++it) {
+        if (*it == state_) {
+            stack.erase(it);
+            break;
+        }
+    }
+}
+
+FailpointThreadBinding Sim::bind_failpoints_to_current_thread() {
+    return FailpointThreadBinding(failpoint_binding_);
 }
 
 void Sim::register_host(const std::string& name, HostFactory factory, ClockModel initial_clock) {
@@ -642,14 +673,17 @@ bool Sim::is_paused(const std::string& name) const {
 }
 
 void Sim::mark_reached(std::string_view event_name) {
+    std::lock_guard<std::mutex> lock(coverage_mutex_);
     ++coverage_counts_[std::string(event_name)];
 }
 
 void Sim::expect_sometimes(std::string event_name) {
+    std::lock_guard<std::mutex> lock(coverage_mutex_);
     expected_sometimes_.insert(std::move(event_name));
 }
 
 std::vector<std::string> Sim::unmet_sometimes() const {
+    std::lock_guard<std::mutex> lock(coverage_mutex_);
     std::vector<std::string> unmet;
     for (const auto& name : expected_sometimes_) {
         auto it = coverage_counts_.find(name);
