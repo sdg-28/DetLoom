@@ -1,7 +1,8 @@
 # DetLoom v1.3.0 Release Notes
 
 **Release date:** 2026-12-30  
-**Tag:** `v1.3.0`  
+**Tag:** `v1.3.0` (annotated tag object `8c39006a`; target commit `e06ebfcc`)  
+**GitHub Release:** [DetLoom v1.3.0](https://github.com/sdg-28/DetLoom/releases/tag/v1.3.0) (id `503911809`; published 2026-12-30T12:40:15Z; non-draft, non-prerelease, latest)  
 **Previous tag:** [`v1.2.0`](https://github.com/sdg-28/DetLoom/releases/tag/v1.2.0) (`60ab4ba`; annotated tag object `fd147a8`)
 
 DetLoom is a zero-dependency C++20 Deterministic Simulation Testing (DST) library for running **existing, unmodified C/C++ distributed systems and storage engines** under deterministic network, disk, clock, and lifecycle faults. v1.3.0 makes deterministic code-internal failpoints usable across real production adapters — including a SUT-owned background OS thread — while keeping default-off traces, fingerprints, public APIs, and CLI modes unchanged.
@@ -52,9 +53,9 @@ Local (Windows, MinGW GCC 15.2.0, CMake/Ninja, Release, `-DDETLOOM_WERROR=ON`):
 - Core CTest **10/10**; NuRaft + LevelDB showcase CTest **16/16**; SQLite showcase CTest **13/13**; `detloom_failpoint` **16/16**.
 - Existing baselines byte-identical to saved references: NuRaft default Seed 10 stdout SHA-256 `F77803A66FC190CE2B0C91A00A4B51E3699D04A111AA601290CD90C1903F44E7` (578 B, fp `0x2c1cd5137c909e7d`); LevelDB Seed 1 SHA-256 `5FEC798F8FA17962C4F60249B3437566D8CD1060ED8D08475EAAA9FEDC31B744`; SQLite Seed 1 SHA-256 `AD9E6F6C0898DFA35E0F9851C46129C7860406FE9E939BCD1CAD7D9D83D39C6B`; `failpoint_demo` twice `0xddb758877252ab49`; NuRaft enabled replay `0xa8144756373f08e5`; SQLite DELETE sync-failpoint `0x901b2d259edd854e`.
 - All five new LevelDB `compaction-failpoint` controls/flows match the table above, including default-off, bounded, probability 0, unknown-name, unlimited, scientific-notation `1e0:1`, and JSONL trace-event assertions in `showcase/leveldb/check_cli.cmake`.
-- Independent adversarial review is completed before publication; outcome and any non-blocking notes are recorded in `docs/HANDOVER.md` (post-release verification commit).
+- Independent adversarial review: **APPROVE**, 0 blockers (report `review_round11.md`, 2026-12-30; only non-blocking wording/process notes, none affecting release facts or code behavior).
 
-GitHub Actions (14 jobs: core Ubuntu GCC Release/NDEBUG, Ubuntu GCC ASan+UBSan, Ubuntu Clang, Windows MSVC `/W4 /WX`, macOS AppleClang; NuRaft/SQLite showcase configs; LevelDB recovery matrix) runs on the release commit pushed to `main`; the annotated `v1.3.0` tag points to the same commit (the workflow defines branch/PR/manual triggers, not a separate tag trigger). At publication of these notes the run for the release commit is pending — see the [Actions run history](https://github.com/sdg-28/DetLoom/actions) (post-publication status recorded in `docs/HANDOVER.md`). Pre-release CI: run #31 (`52461872599` on code commit `9336b20`) passed **14/14**; docs-only run #32 (`52462698827` on `a9e45f6`) recorded `failure` with 13/14 success because `macOS AppleClang (Release)` was cancelled before any steps (empty steps list; not a reproduced code failure), while the same job passed in #31 on identical code. Local Linux/macOS/MSVC builds were not rerun locally; CI covers them.
+GitHub Actions (14 jobs: core Ubuntu GCC Release/NDEBUG, Ubuntu GCC ASan+UBSan, Ubuntu Clang, Windows MSVC `/W4 /WX`, macOS AppleClang; NuRaft/SQLite showcase configs; LevelDB recovery matrix) ran on release commit `e06ebfc` via the `main` push (run #33, id `52751853720`; the workflow defines branch/PR/manual triggers, not a tag trigger, and tag `v1.3.0` points to the same commit). Result: **13/14 jobs succeeded; `macOS AppleClang (Release)` was cancelled before any steps** after queuing for ~15 minutes on both attempt 1 and API rerun attempt 2 (run conclusion `failure`; no code step failed). Pre-release run #31 (`52461872599` on `9336b20`, whose code is identical to the release commit apart from docs/CMake version) passed **14/14** including the same macOS job; docs-only run #32 (`52462698827` on `a9e45f6`) showed the same 13/14 cancellation pattern. Local Linux/macOS/MSVC builds were not rerun locally; CI covers them.
 
 ## Known Limitations / Not Verified
 

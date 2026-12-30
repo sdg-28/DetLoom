@@ -4,7 +4,7 @@ This document records the mid-term direction review after the v1.3.0 failpoint s
 
 ## 1. Baseline at planning time
 
-- **Release baseline:** v1.3.0 (tag `v1.3.0`; release closure in progress at time of this planning commit) packages deterministic code-internal failpoints, the cross-thread `FailpointThreadBinding` API, and failpoint seams in three unmodified C/C++ systems:
+- **Release baseline:** v1.3.0 (published 2026-12-30 as annotated tag `v1.3.0` → commit `e06ebfcc`; GitHub Release [`DetLoom v1.3.0`](https://github.com/sdg-28/DetLoom/releases/tag/v1.3.0), id `503911809`) packages deterministic code-internal failpoints, the cross-thread `FailpointThreadBinding` API, and failpoint seams in three unmodified C/C++ systems:
   - `eBay/NuRaft @ 063bb93e`: `nuraft.rpc.deliver` (peer-RPC drop, timeout/retry recovery).
   - `SQLite 3.49.1`: `sqlite.vfs.sync` (VFS `xSync` returns `SQLITE_IOERR_FSYNC`, rollback/crash/retry scenario).
   - `google/leveldb 1.23`: `leveldb.compaction.write` (`DiskEnv` background worker `.ldb` append returns `Status::IOError`, sticky `bg_error_` probe, crash-image recovery, bounded retry).
@@ -19,7 +19,7 @@ This document records the mid-term direction review after the v1.3.0 failpoint s
 
 | Priority | Direction | Why it matters | Cost / risk | Decision |
 | --- | --- | --- | --- | --- |
-| **P0 (now)** | **v1.3.0 release closure**: version 1.3.0, CHANGELOG/release notes/README/HANDOVER/roadmap, annotated tag, GitHub Release, release-commit CI verification (same commit as tag) | Freezes three completed failpoint slices and cross-thread API into a reproducible public artifact; resolves stale `Unreleased`/v1.2.0 references; no code behavior change | Low: docs + CMake version + tag/release; main risk is stale claims/links, checked by independent review | **Selected for immediate execution in Round 11** |
+| **P0 (now)** | **v1.3.0 release closure**: version 1.3.0, CHANGELOG/release notes/README/HANDOVER/roadmap, annotated tag, GitHub Release, release-commit CI verification (same commit as tag) | Freezes three completed failpoint slices and cross-thread API into a reproducible public artifact; resolves stale `Unreleased`/v1.2.0 references; no code behavior change | Low: docs + CMake version + tag/release; main risk is stale claims/links, checked by independent review | **Selected, executed, and published in Round 11** |
 | **P1** | **Failpoint depth for v1.3.x / v1.4.0**: multi-point SQLite guard generalization; failpoint-run manifest/summary; auxiliary-thread multi-evaluator determinism boundary audit; LevelDB multi-point coverage (e.g. manifest/rename) only if upstream semantics stay honest | Extends proven failpoint capability without inventing new adapters; closes Round 9/10 non-blocking notes | Medium: concurrency/determinism semantics and docs must stay exact; new points risk false confidence | Next code candidate after release; start with low-risk guard/manifest/test work and require independent review |
 | **P2** | **Core hardening & packaging**: clean install/find_package consumer test across platforms, sanitizer soak matrix, trace/diff usability, and public API/ABI compatibility notes | Makes DetLoom easier to adopt and catches packaging regressions; directly testable in CI | Medium: CI time and cross-platform MSVC/macOS quirks; keep zero-dependency core | Bundle with P1 where small; do not expand scope into new transports |
 | **P3** | **Fourth unmodified real-system showcase** (e.g. RocksDB, SQLite multi-thread, or another storage/consensus target) | Broadens real-world evidence beyond three systems | High: fetch/pin/build cost, platform variability, long-running CI, risk of shallow coverage | Defer until P1/P2 stabilize; require a failure mode that existing three showcases cannot express |
@@ -40,6 +40,8 @@ Acceptance:
 - Full local regression remains green: core CTest **10/10**, NuRaft + LevelDB **16/16**, SQLite **13/13**, `detloom_failpoint` **16/16**; baseline hashes unchanged.
 - Annotated tag `v1.3.0` pushed to `origin`; GitHub Release `DetLoom v1.3.0` published (non-draft, non-prerelease, latest) with body matching `docs/RELEASE_NOTES_v1.3.0.md`; release page returns HTTP 200 and API confirms tag/commit.
 - Independent adversarial review reports **APPROVE** with 0 blockers; external verification agent completes **>= 2 retrieval rounds** with URL + credibility grades.
+
+**Status (2026-12-30): met.** Version/package version verified (`1.3.0`, `SameMajorVersion`); annotated tag and GitHub Release verified via API/HTML (`503911809`, latest, non-draft/non-prerelease, body byte-matches notes); independent adversarial review **APPROVE** (0 blockers, `review_round11.md`); external verification **>= 2 retrieval rounds** (`round11_v1_3_0_release_verification.md`); local regression 10/10 core, 16/16 NuRaft+LevelDB, 13/13 SQLite, 16/16 failpoint with baselines unchanged. **CI caveat:** release-commit run #33 (`e06ebfcc`) was 13/14 success because `macOS AppleClang (Release)` queued ~15 min and was cancelled with 0 steps on attempt 1 and rerun attempt 2 (no code step failed); pre-release run #31 on code identical apart from docs/CMake version passed 14/14 including the same macOS job. Re-check macOS runner availability on the next push; do not treat #33's overall conclusion as code-test failure.
 
 ### M1 — Failpoint depth and guardrails (next)
 
