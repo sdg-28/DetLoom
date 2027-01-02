@@ -66,4 +66,4 @@ Gate: a concrete fault/consistency path not already covered by NuRaft/SQLite/Lev
 
 ## 4. Immediate next step chosen
 
-Execute **M0 (v1.3.0 release closure)** now: bump version, finalize release documentation and roadmap, verify full regression, obtain independent adversarial review approval, commit/push, create annotated tag and GitHub Release, then verify tag/release/CI state. After M0, M1 is the default next coding milestone unless upstream maintainer feedback arrives first.
+M0 is complete and published. The SQLite/LevelDB cross-system case study is complete and linked from the README. The next coding milestone is **M1 failpoint depth and guardrails**. Start with a machine-readable failpoint-run summary and generalized configured-name validation, then add regression tests while preserving default-off fingerprints. NuRaft upstream follow-up remains a background track and should only receive substantive updates.
