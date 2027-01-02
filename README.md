@@ -8,6 +8,15 @@
 
 > **What's new in v1.3.0 (2026-12-30):** deterministic code-internal **Failpoint / Buggify** support across the core and three unmodified real adapters — `eBay/NuRaft` (`nuraft.rpc.deliver`), `SQLite 3.49.1` VFS (`sqlite.vfs.sync`), and `google/leveldb 1.23` `DiskEnv` background compaction writes (`leveldb.compaction.write`) — plus the additive RAII **`FailpointThreadBinding`** / `Sim::bind_failpoints_to_current_thread()` API for SUT-owned auxiliary OS threads (mutex-synchronized `BindingState` + atomic `alive`), and a strict locale-independent `--failpoint` CLI probability parser. Default-off traces, fingerprints, public APIs, and existing CLI modes are unchanged. v1.3.0 also includes the post-v1.2.0 upstream follow-up (PR [`eBay/NuRaft#699`](https://github.com/eBay/NuRaft/pull/699) open/unmerged; SQLite Bug Forum thread `db14d43b0e38` publicly `Status: Open`, 0 replies) and the prioritized [`docs/ROADMAP.md`](docs/ROADMAP.md). See [`docs/RELEASE_NOTES_v1.3.0.md`](docs/RELEASE_NOTES_v1.3.0.md) (released as [`DetLoom v1.3.0`](https://github.com/sdg-28/DetLoom/releases/tag/v1.3.0)), [`docs/RELEASE_NOTES_v1.2.0.md`](docs/RELEASE_NOTES_v1.2.0.md), [`docs/UPSTREAM_695_FIX_VERIFICATION.md`](docs/UPSTREAM_695_FIX_VERIFICATION.md), [`docs/ROADMAP.md`](docs/ROADMAP.md), and [`CHANGELOG.md`](CHANGELOG.md).
 
+## Start Here
+
+- **Five-minute overview:** [Cross-System Case Study — SQLite and LevelDB](docs/CASE_STUDY_SQLITE_LEVELDB.md)
+- **Strongest independent evidence:** [NuRaft N8/N16 real Asio TCP reproducer](showcase/nuraft/native_pr657_asio_repro.cxx) and [upstream fix verification](docs/UPSTREAM_695_FIX_VERIFICATION.md)
+- **Storage campaigns:** [LevelDB case study](docs/CASE_STUDY_LEVELDB.md) and [SQLite case study](docs/CASE_STUDY_SQLITE.md)
+- **How to share the results responsibly:** [Public Impact Plan](docs/PUBLIC_IMPACT_PLAN.md)
+
+The short version is that DetLoom applies one deterministic failure-testing method to consensus, LSM storage, and B-tree SQL systems while keeping each system's native recovery oracle.
+
 ## Verified Real-World C/C++ Integrations (Zero Upstream Patches)
 
 | Target System | Domain | Adapter Seam | Verified Result (CI-Gated: Linux GCC, ASan+UBSan, Windows MSVC `/W4 /WX`) | Case Study |
