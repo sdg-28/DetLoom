@@ -53,6 +53,10 @@ Candidate deliverables (slice small, additive):
 
 Acceptance: all existing suites and baselines unchanged; new tests fail before fix/pass after; independent review APPROVE; CI 14 jobs green; docs synced.
 
+### M1 review (2027-01-02)
+
+The existing implementation already covers the main guardrails: malformed and duplicate failpoint specs, mode mismatch, unknown-name INCONCLUSIVE, probability-zero controls, bounded and unlimited fire behavior, replay matching, and trace-note assertions. Local verification passed detloom_failpoint, detloom_leveldb_cli, and detloom_nuraft_cli after rebuilding stale binaries. The remaining M1 work is intentionally narrower: add a portable machine-readable run summary and extend the same summary contract to SQLite without changing default-off fingerprints.
+
 ### M2 — Core packaging / tooling hardening
 
 - Clean install + `find_package(DetLoom)` consumer build using `detloom::detloom` on Linux/Windows/macOS CI; verify C++20 compile features and version file.
