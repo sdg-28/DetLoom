@@ -62,6 +62,10 @@ jobs:
         shell: bash
         run: ctest --test-dir build -C ${{ matrix.build_type }} --output-on-failure --timeout 120
 
+      - name: Validate machine-readable showcase summary parser
+        shell: bash
+        run: python tools/test_summarize_showcase.py
+
       - name: Verify CMake Install
         shell: bash
         run: cmake --install build --config ${{ matrix.build_type }} --prefix build/install
